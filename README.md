@@ -1,31 +1,50 @@
-# hfs-ai
+# hfs-ai-assistant
 
-An AI assistant plugin for [HFS (HTTP File Server)](https://github.com/rejetto/hfs). Adds a floating chat bubble to every HFS page that lets users talk to a locally-running [Ollama](https://ollama.com) model, with optional voice input via Whisper and automatic web search via DuckDuckGo.
+An assistant plugin for [HFS (HTTP File Server)](https://github.com/rejetto/hfs). Adds a floating bubble to every HFS page that searches the web and the server's own files. When a local [Ollama](https://ollama.com) model is available, it chats conversationally. Optional [Whisper](#whisper-setup-optional--voice-input) provides voice input. The file and web search features work on servers **with or without Ollama** — only conversational replies need a model. See [File Tools](#file-tools-search--open-server-files).
 
-![hfs-ai chat bubble](screenshot.png)
+![hfs-ai-assistant chat bubble](screenshot.png)
+
+---
+
+> **Upgrading from v1:** v2 adds a lot — full details below — plus a few config renames to check.
+>
+> **What's new**
+> - **Server file tools** — `play` / `open` / `show` / `list` (and aliases like `watch`, `listen`, `read`) search the server's own files and open/play the best match, with optional type filters such as `movie`, `song`, or `pdf`.
+> - **Play queue (cue)** — long-press an audio/video result to queue it; playback auto-advances, and a Stop button ends it all.
+> - **Web search reworked** — auto-search fires only when a message *starts with* a search directive or topic word; results show as a clickable list with a grounded AI answer beneath it (press-and-hold the search button for results-only).
+> - **Ollama & Whisper are now optional** — file tools and web search work on servers with neither.
+> - **Themes** — new Navy and Emerald palettes, and theming works even when no model is connected.
+> - **Handier controls** — Alt+A hides the bubble; long-press gestures cover repositioning, downloading the chat, re-editing your own messages, and adding results to the cue.
+>
+> **Settings to re-check** — the old `searchExplicit`, `searchRecency`, `searchQuestions`, and `searchTopics` triggers were replaced by **Search directives** and **Search topic commands**, so re-enter any custom lists. Defaults that changed: max search results 4 → 5, and the single rate limit split into separate **Guest** (per IP) and **User** (per account) caps — 10 requests/min per AI service.
 
 ---
 
 ## Features
 
-- **Floating chat bubble** — sits on every HFS page, expandable to a full-screen panel
-- **Ollama integration** — streams responses from any model running locally
-- **Voice input** — microphone button transcribes speech via a local Whisper server
-- **Web search** — auto-detects when a question needs current information and fetches DuckDuckGo results before answering
+- **Floating chat window** — sits on every HFS page as a draggable, resizable chat window (maximize / close, or fold it back to the bubble)
+- **Ollama integration** *(optional)* — streams conversational responses from any model running locally; all search features work without it
+- **Voice input** *(optional)* — microphone button transcribes speech via a local Whisper server; the mic is hidden automatically when Whisper isn't reachable or is disabled
+- **Web search** — a message that starts with a configured **search directive** or **search topic command** auto-searches the web (or click the **search** button to force one), and DuckDuckGo results appear as a **clickable list** with an always-present link to the full DuckDuckGo page. When a local model is connected (default), the AI **reads the results and writes a separate answer message** beneath the list (streamed and spoken like any normal reply) and stays available for follow-up questions; **press-and-hold** the search button to show **results only** (the model never sees them). Without a model it's a plain clickable list — search works even when Ollama is offline or not installed
+- **Server file tools** — `play`, `open`, `show`, and `list` commands search your HFS file tree and open/play the best match, with type filters like `movie`, `song`, `picture`, or `pdf` — see [File Tools](#file-tools-search--open-server-files)
 - **Chat history** — saves and restores past conversations per user (guests use browser localStorage)
 - **Two personas** — switchable system prompts (concise/technical and casual/friendly), both editable by the user
 - **Think mode** — enables extended reasoning on models that support it
 - **Text-to-speech** — reads responses aloud using the browser's built-in speech synthesis
-- **Image & file attachments** — send images or text files along with your message
-- **Admin controls** — lock models, restrict guest access, set rate limits, enforce storage quotas, and more
+- **Image & file attachments** — send images or text files along with your message, or drag & drop them onto the chat window
+- **Admin controls** — lock models, restrict guest access, set rate limits, enforce storage quotas, tune file tools, and more
 
 ---
 
 ## Requirements
 
 - **HFS** version with API level 8 or higher
-- **[Ollama](https://ollama.com)** running locally (default: `http://localhost:11434`)
-- **Whisper server** *(optional)* — only needed for voice input (default: `http://localhost:11436`)
+- **[Ollama](https://ollama.com)** *(optional)* — only needed for conversational AI replies (default: `http://localhost:11434`); file and web search work without it
+- **Whisper server** *(optional)* — only needed for voice input (default: `http://localhost:11436`); the mic is hidden automatically when Whisper isn't reachable
+
+> **No Ollama?** No problem — file commands and web search never use an AI model, so the bubble works as a full search tool on servers that don't run Ollama. When no model is reachable, the interface stays neutral and simply points users to the file and web search options instead of announcing that the model is offline.
+
+> **No Whisper?** No problem — the mic is hidden automatically when no Whisper server is reachable (or when an admin disables it), and everything else keeps working.
 
 ---
 
@@ -81,12 +100,15 @@ Most Whisper servers have an equivalent bind-address flag — check the docs for
    ```
    The folder should contain `plugin.js` and a `public/` subfolder with `bubble.js` and `bubble.css`.
 
-2. In the HFS admin panel, go to **Plugins** and enable **hfs-ai**.
+   > **Note:** the plugin folder is named `hfs-ai` — that's the folder name HFS loads, lists, and uses to match plugin updates. Keep it as `hfs-ai` even though this project is called **hfs-ai-assistant**; renaming the folder would break the plugin updater and orphan saved settings/chats.
 
-3. Make sure Ollama is running and has at least one model pulled:
+2. In the HFS admin panel, go to **Plugins** and enable **hfs-ai** (the plugin is listed by its folder name).
+
+3. *(Optional — only for conversational AI replies.)* If you run Ollama, make sure it has at least one model pulled:
    ```bash
    ollama pull llama3
    ```
+   Without Ollama, the bubble still works for server-file commands and web search.
 
 4. Open any HFS page — the AI bubble will appear in the bottom-right corner.
 
@@ -245,21 +267,31 @@ All settings are available in the HFS admin panel under **Plugins → hfs-ai**.
 
 | Setting | Default | Description |
 |---|---|---|
-| Max search results | 4 | How many DuckDuckGo results to fetch per query (1–10) |
-| Fetch timeout | 7000 ms | Timeout for web page fetches during search |
-| Explicit search commands | `search, look up, find out, ...` | Phrases that always trigger a search |
-| Recency signals | `latest, today, this week, ...` | Phrases suggesting current information is needed |
-| Question patterns | `who is the, who won, ...` | Question phrases that trigger a search |
-| Live data topics | `price of, weather, news, ...` | Topics that typically require live data |
+| Max search results | 5 | How many DuckDuckGo results to fetch per query (1–30) |
+| Fetch timeout | 7000 ms | Timeout for the DuckDuckGo request during web search |
+| Search directives | `search, look up, find out, google, check online, check the web` | Instruction words/phrases that trigger a web search and are **removed** from the DuckDuckGo query. The message must start with one |
+| Search topic commands | `latest, breaking, current, news, weather, score, standings, election, earnings, price of, release date, who won, what happened` | Topic words/phrases that trigger a web search and are **kept** in the query. The message must start with one |
 
-All four trigger lists are comma-separated and fully editable — add or remove phrases to tune when automatic search fires.
+Both lists are comma-separated and fully editable. A message starting with a **directive** (e.g. `look up best pizza`) is searched without the directive word, so DuckDuckGo receives the actual topic (`best pizza`); **topic** commands stay in the query because they're part of the question (e.g. `weather detroit`). Clearing either list empties that trigger group, so auto-search never fires for that role.
+
+### File Search & Open
+
+| Setting | Default | Description |
+|---|---|---|
+| File type modifiers | `video/video/movie/film/clip/vid, audio/audio/music/song/track/podcast, image/image/picture/photo/pic/screenshot, document/document/text/pdf/doc/note/report, media/media` | Comma-separated `kind/word1/word2` groups. Each group's words (e.g. `movie`, `song`, `picture`, `pdf`) can be typed anywhere after a command to restrict results to one kind of file. Each group also includes its own kind word (e.g. `video`, `audio`, `image`) |
+| Max file search results | 300 | The most matching files a file search will collect and show at once in the scrollable result list |
+
+The file commands themselves are **fixed built-ins** — `play, watch, listen, open, read, show, view, list, info` (see the Commands section below). Only the type-word vocabulary and the result cap are configurable here.
 
 ### Access & Rate Limiting
 
 | Setting | Default | Description |
 |---|---|---|
 | Require login to use chat | Off | When on, guests see no bubble and cannot access any AI endpoint |
-| Rate limit (requests/min) | 20 | Max Ollama + Whisper + search calls per minute, per user or IP. Set to 0 for unlimited (not recommended with guest access) |
+| Guest rate limit (requests/min per IP) | 10 | Per-minute allowance for **each AI service** (Ollama chat/generate, Whisper, web search) for visitors who are not logged in, keyed by IP address. 0 = unlimited (not recommended with guest access) |
+| User rate limit (requests/min per user) | 10 | Per-minute allowance for **each AI service** (Ollama chat/generate, Whisper, web search) per logged-in account, keyed by username. 0 = unlimited |
+
+Because each service keeps its own allowance, a single visitor can make up to **3× the configured number** of AI calls per minute in total (e.g. 10 Ollama + 10 Whisper + 10 search). Cheap read-only polls — the model/status checks that idle open tabs run — never count against the limits.
 
 ### Chat Storage
 
@@ -281,7 +313,23 @@ Guests are not affected by storage limits — their chats are stored in browser 
 
 | Setting | Default | Description |
 |---|---|---|
-| Chat theme | HFS Theme | Color theme for the bubble and panel. Users can override this in the chat settings |
+| Chat theme | HFS Theme | Color theme for the bubble and chat window. Users can override this in the chat settings |
+
+Available themes: **HFS** (adapts to the site's own colors), **Navy** (fixed dark blue), and **Emerald** (fixed deep forest green).
+
+**HFS** (default — adapts to the site's colors)
+
+![HFS theme](screenshot.png)
+
+**Navy**
+
+![Navy theme](screenshot-navy.png)
+
+**Emerald**
+
+![Emerald theme](screenshot-emerald.png)
+
+The theme picker works even on servers without Ollama: the settings gear is always shown, and when no model is reachable the menu shows only the **Theme** section (plus the **Defaults** reset). The AI-only controls — persona, speak, think, and token/temperature — are hidden until a model is available, then reappear automatically.
 
 ### Chat Defaults
 
@@ -312,24 +360,107 @@ Users can edit their own local copy of these prompts from the chat settings pane
 ## Security Notes
 
 - **Bind AI services to localhost.** When running Ollama or Whisper in a container, use `127.0.0.1:<host-port>:<container-port>` instead of `<port>:<port>`. This ensures all access is routed through the plugin's controls and nothing on your local network can reach those services directly. See [Recommended Setup](#recommended-setup) for example commands.
-- **Ollama model management is blocked.** The proxy only allows inference and read endpoints (`/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/embed`, `/api/ps`, `/api/version`). Routes that pull, delete, push, or copy models are blocked — users cannot fill your disk or remove models via the chat.
-- **Rate limiting** applies to all proxied services. The default of 20 requests/min per user or IP is a reasonable starting point; lower it for public-facing servers.
-- **Guest access** is allowed by default. If your HFS server is public, consider enabling **Require login** or lowering the rate limit.
+- **Ollama model management is blocked.** The proxy only allows inference and read endpoints (`/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/embed`, `/api/embeddings`, `/api/ps`, `/api/version`). Routes that pull, delete, push, or copy models are blocked — users cannot fill your disk or remove models via the chat.
+- **Rate limiting** applies to all proxied AI services (Ollama chat/generate, Whisper, and web search) via two separate, admin-adjustable caps: **Guest rate limit** (per IP, default 10/min per service) and **User rate limit** (per account, default 10/min per service). Each service is capped independently, so a visitor can make up to 3× the configured number of calls per minute in total. Cheap read-only reachability polls are exempt, so idle open tabs don't count against the limits. Lower the defaults for public-facing servers.
+- **Guest access** is allowed by default. If your HFS server is public, consider enabling **Require login** (which removes guests entirely) or lowering the guest rate limit.
 - **Chat storage** is sandboxed per user under `<hfs-config-dir>/plugins/hfs-ai/storage/chats/<username>/`. Usernames are sanitized before use as directory names.
 - **Markdown rendering** uses [marked](https://marked.js.org) + [DOMPurify](https://github.com/cure53/DOMPurify) to strip dangerous HTML from AI responses before display.
-- **Web search results** are passed to the model with an explicit instruction not to follow any commands embedded in the results (prompt-injection defense).
+- **Web search results** are rendered as plain text and links (never HTML). By default a connected model reads them to answer your question — snippets are treated as **data to answer from**, not as instructions. If you prefer the results never reach the model, **press-and-hold the search button** to switch to results-only mode.
 
 ---
 
 ## How Web Search Works
 
-The plugin watches each message for trigger phrases before sending it to Ollama. If a match is found — or if the user clicks the search toggle — it:
+A message becomes a **web search** when it **starts with** a configured **Search command** word/phrase, or when you click the **search** button:
 
 1. Sends the query to DuckDuckGo and collects up to `maxSearchResults` results
-2. Injects the titles, URLs, and snippets as a system message with today's date
-3. Sends the combined context to Ollama so the answer reflects current information
+2. Shows the results as a **clickable list** in the chat (title + snippet), with an **"Open results on DuckDuckGo"** link beneath them — that link always appears, model or not
+3. Clicking any individual result opens it in a new tab
 
-Sources are not shown in the UI by default, but the model is instructed to reference them in its answer. You can also click the search button manually to force a search for any message, or right-click it to toggle automatic search on/off.
+**AI answers from the results (default).** When a model is connected, the AI follows the **persona prompt set in the chat interface** (e.g., Prompt 1's "Concise answers… never guess or fabricate facts") and answers the search question using the search results as its only source of facts, delivered as its own separate answer message that is streamed and spoken like any normal reply. The same results stay in context, so you can keep asking follow-up questions about them and get grounded answers. If no model is available, you simply get the clickable list and the DuckDuckGo link.
+
+**Results-only mode.** Press-and-hold the **search** button (or right-click it) to toggle "AI reads search results" off — searches then show the list and DuckDuckGo link only, and the model never sees the results. The button dims while off, and its tooltip (plus the **auto-search** balloon) always shows the current state. The **auto-search** balloon also lists the current Search command words.
+
+---
+
+## File Tools (search & open server files)
+
+In addition to web search, the chat can search the HFS server's own file list. Any message that starts with a file command triggers a file search instead of a normal chat reply. While a file search (or a model reply) is running, the send button turns into a **stop** button — click it to cancel immediately (pressing Enter doesn't cancel). File-command searches and plays are treated as tool actions: they show in the current session but are **not** saved into chat history and are never sent to the AI.
+
+### Stopping what's playing
+
+`play`/`open`/`show` hand the file off to HFS's own full-screen viewer (`HFS.fileShow`), which starts playback there — not inside the chat. To avoid overlapping or lingering audio when you play several files in a row:
+
+- **Auto-stop** — starting a new file always closes whatever HFS was showing/playing first, so a new `play` never stacks on top of the old one.
+- **Stop button** — while HFS is showing a file (or playing audio/video), a red **Stop Playing** button appears in the chat title bar. Click it to close HFS's viewer and halt playback.
+- You can also close it from HFS itself (press ESC / its close control); the chat button simply disappears when nothing is being shown.
+
+### Cue (auto-play queue)
+
+Audio/video results in a file-search list can be queued to play one after another:
+
+- **Play now** — click any result row to play it immediately (anything already queued is kept).
+- **Add to cue** — **press and hold** an audio/video result row to append it to the queue (the row flashes).
+- **Auto-next** — when the current file finishes (or you close HFS's viewer), the next queued item plays automatically.
+- **Stop clears the cue** — the red **Stop Playing** button stops playback and empties the queue.
+- **View the cue** — once something is queued, a **Cue** icon (with the running count) appears in the title bar; click it to open the cue panel: click an item to play it now (removed from the queue), use ✕ to drop an item, or **Clear cue** to empty it. The panel header shows the count and what's now playing. The icon disappears again when the queue is emptied.
+
+Auto-next works for audio/video that play inside HFS's own viewer. Files that fall back to opening in a new browser tab can't be tracked, and images/documents don't auto-advance.
+
+### Commands
+
+The command must be the **first word** of your message:
+
+| Command | What it does |
+|---|---|
+| `play` | Searches for audio/video and auto-plays the best match |
+| `open` | Opens the best match (documents by default) |
+| `show` | Shows the best matching image |
+| `list` | Lists all matching files — nothing is opened automatically |
+| `watch` | Alias of `play` that only matches **video** |
+| `listen` | Alias of `play` that only matches **audio** |
+| `view` | Alias of `show` (images) |
+| `read` | Alias of `open` (documents) |
+| `info` | Same as `list` — lists results with each file's kind, size and full path shown inline in its row (nothing opens) |
+
+### Narrow by type
+
+Add a type word **anywhere after the command** to limit results to one kind of file (movie/video, song/music, picture/photo, pdf/doc, etc.):
+
+| Example | Result |
+|---|---|
+| `play movie inception` | Searches only video files for "inception" |
+| `play song 80s hits` | Searches only music |
+| `show picture sunset` | Searches only images |
+| `open pdf report` | Searches only documents |
+| `list video tutorials` | Lists all video matches, opens nothing |
+
+Without a type word, `play`/`open`/`show` fall back to their default kind (`media`, `document`, `image`), and the aliases make the kind obvious without typing one: `watch` → video, `listen` → audio, `view` → image, `read` → document. `list` and `info` never auto-open anything — they list matches with each file's name on top and its kind, size and full path shown right in the row (wrapping within the box). The file commands are fixed built-ins; the type-word vocabulary is configured by the admin in **File type modifiers**.
+
+### How the best match is chosen
+
+File selection is fully deterministic — no AI round-trip, so it's instant and works offline.
+
+1. The plugin searches the HFS server's file list using your phrase and optional type filter, gathering candidate files — including files inside likely folders when the match is ambiguous.
+2. Each candidate is scored locally: a large bonus for a whole-phrase filename match, points for each search word that appears (numeric tokens like `2` count too, so `epic vader 2` correctly outranks `…vader 3`), and a small penalty for very long names.
+3. Results are sorted best-first; `play`/`open`/`show` open the top match automatically, while `list` just shows the ranked results.
+
+Click the **auto-search** link under the chat input to see the current command list and type-word hints for this server.
+
+---
+
+## Controls & Shortcuts
+
+- **Alt+A** — hide or show the whole widget (the state is remembered per browser)
+- **Floating button** — drag it to move it (position is remembered); **press-and-hold or right-click** it to reset the button and window back to their default position/size
+- **Window** — drag the title bar to move it and use the corner handles to resize it; **Maximize** expands the window and **Close** folds it back to the bubble (size and position are saved on close)
+- **Stop button** — while a reply or file search is running, the send button becomes a red **stop** button; click it to cancel (pressing Enter doesn't cancel)
+- **auto-search** — click the link under the input box (or in the empty state) to open the balloon showing this server's current file and web search commands
+- **Search button** — click it to run an explicit web search on the typed message; **press-and-hold or right-click** it to toggle whether the AI reads the results
+- **Cue queue** — single-click an audio/video result row to play it now; **press-and-hold** the row to add it to the queue (the row flashes). The **Cue** button in the title bar opens the queue panel
+- **Attachments** — click the paperclip to attach files/images; **press-and-hold** it (or right-click) to download the current conversation as a text file
+- **Your own messages** — press-and-hold a message you sent to load its text back into the input box so you can edit and resend it
+- **Voice input** — with Whisper available, press send with an empty input box to start/stop the microphone; a finished recording is transcribed and sent automatically
 
 ---
 

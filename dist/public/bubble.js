@@ -1,7 +1,8 @@
+// public/bubble.js
 'use strict';
 (function () {
 
-// ── Constants ─────────────────────────────────────────────────────────────────
+// ── Constants ───────────────────────────────────────────────────────────────
 const AI               = '/~/ai'
 const OLLAMA_HOST      = AI + '/ollama'
 const WHISPER_URL      = AI + '/whisper'
@@ -11,7 +12,8 @@ const SILENCE_GRACE_MS  = 1500
 const IMAGE_MAX_PX     = 1280
 const IMAGE_QUALITY    = 0.85
 const SAVE_DEBOUNCE    = 2000
-const MAX_HISTORY_MSGS = 40   // cap: how many non-system messages to keep in context
+const MAX_HISTORY_MSGS = 40
+const GROUND_SNIPPET   = 300   // per-result snippet length fed to the model for grounding
 const LS               = localStorage
 const LS_CHATS_KEY     = 'ai_guest_chats'
 
@@ -23,30 +25,82 @@ const LANG_EXT = {
   csv: 'csv', txt: 'txt',
 }
 
-// ── State ─────────────────────────────────────────────────────────────────────
+// ── File command system ──────────────────────────────────────────────────
+// File commands are a fixed, built-in vocabulary (behavior lives in
+// COMMAND_BEHAVIOR below). Admins tune the TYPE words via fileTypeModifiers.
+const FILE_COMMANDS = ['play', 'watch', 'listen', 'open', 'read', 'show', 'view', 'list', 'info']
+let FILE_TYPE_MODIFIERS = {
+  video: ['video', 'movie', 'film', 'clip', 'vid'],
+  audio: ['audio', 'music', 'song', 'track', 'podcast'],
+  image: ['image', 'picture', 'photo', 'photograph', 'pic', 'img', 'screenshot', 'snapshot'],
+  document: ['document', 'text', 'pdf', 'doc', 'note', 'report', 'paper', 'spreadsheet', 'presentation'],
+  media: ['media'],
+}
+const COMMAND_BEHAVIOR = {
+  play:   { autoOpen: true,  defaultKind: 'media' },
+  open:   { autoOpen: true,  defaultKind: 'document' },
+  show:   { autoOpen: true,  defaultKind: 'image' },
+  list:   { autoOpen: false, defaultKind: null },
+  // Kind-implying aliases so no type word is needed (watch = play video, etc.)
+  watch:  { autoOpen: true,  defaultKind: 'video' },
+  listen: { autoOpen: true,  defaultKind: 'audio' },
+  view:   { autoOpen: true,  defaultKind: 'image' },
+  read:   { autoOpen: true,  defaultKind: 'document' },
+  // info reports the best match's path/size/kind without opening it.
+  info:   { autoOpen: false, defaultKind: null },
+}
+
+function buildModifierPatterns() {
+  const patterns = {}
+  for (const [kind, words] of Object.entries(FILE_TYPE_MODIFIERS)) {
+    patterns[kind] = words.map(w => ({ 
+      re: new RegExp('\\b' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i'),
+      word: w
+    }))
+  }
+  return patterns
+}
+let MODIFIER_PATTERNS = buildModifierPatterns()
+
+// ── State ──────────────────────────────────────────────────────────────────
 let ollamaModel    = (LS.getItem('ai_model') || '').replace(/:latest$/i, '')
 let chatTheme      = LS.getItem('ai_theme') ?? null
+// Theme keys that have a palette in bubble.css (matched via [data-ai-theme]).
+// Unknown/stale values fall back to the default 'hfs' (site-matching) palette.
+const AI_THEMES = ['hfs', 'navy', 'emerald']
 let personaMode    = LS.getItem('ai_persona') ?? null
 let speakMode      = LS.getItem('ai_speak') ?? null
 let thinkMode      = LS.getItem('ai_think') ?? null
 let numPredict     = LS.getItem('ai_numpredict') !== null ? parseInt(LS.getItem('ai_numpredict'), 10) : null
 let temperature    = LS.getItem('ai_temp') !== null ? parseFloat(LS.getItem('ai_temp')) : null
+let aiOnline       = false   // Ollama (AI chat) reachability, refreshed by checkStatus()
+let whisperOnline  = false   // Whisper (voice input) reachability, refreshed by checkWhisper()
+
+// ── Search grounding state ──────────────────────────────────────────────
+// groundResults: when on (default), a model (if reachable) reads the web
+// results and writes an answer beneath them; press-and-hold the search button
+// toggles it. lastSearch: the most recent web search { query, results }, kept
+// so plain follow-up questions can be answered against the same results.
+let groundResults = LS.getItem('ai_ground') !== 'off'
+let lastSearch    = null
 
 let SRV = { persona: 'prompt1', speak: 'off', think: 'off', numPredict: -1, temperature: 1.0, theme: 'hfs' }
-
 let SERVER_PROMPT1_PROMPT = ''
 let SERVER_PROMPT2_PROMPT = ''
-let PERSONA_PROMPTS        = { prompt1: '', prompt2: '' }
+let PERSONA_PROMPTS = { prompt1: '', prompt2: '' }
 
-let SEARCH_EXPLICIT  = buildDefaultSearchPatterns('search,look up,find out,google,check online,check the web')
-let SEARCH_RECENCY   = buildDefaultSearchPatterns('latest,currently,right now,today,this week,this year,recently,breaking')
-let SEARCH_QUESTIONS = buildDefaultSearchPatterns('who is the,what is the current,who won,what happened,how is')
-let SEARCH_TOPICS    = buildDefaultSearchPatterns('price of,weather,score,news,standings,election,earnings,release date,launch')
+// Auto-search triggers are split by role. "Directives" (search, look up, find
+// out…) only ask for a search and are stripped from the query; "topic commands"
+// (news, weather, price of…) are part of the question and are kept in it.
+let SEARCH_TOPIC     = buildDefaultSearchPatterns('latest,breaking,current,news,weather,score,standings,election,earnings,price of,release date,who won,what happened')
+let SEARCH_DIRECTIVE = buildDefaultSearchPatterns('search,look up,find out,google,check online,check the web')
+
+let FILE_SEARCH_TOTAL = 300   // admin max: matches collected & shown in the result list
 
 let panelOpen      = false
-let isFullscreen   = false
-let history        = []       // { role, content, images? }
-let attachments    = []       // { type, name, size, base64, mime, content, thumbDataUrl }
+let isMaximized    = false
+let history        = []
+let attachments    = []
 let isStreaming    = false
 let abortCtrl      = null
 let currentChatId  = null
@@ -60,13 +114,20 @@ let isDragging     = false
 let dragOffX = 0, dragOffY = 0
 let confirmResolve = null
 let editingPersona = null
-let savedPanelOpen = false, savedFullscreen = false
+
+// ── Cue (auto-play queue) state ─────────────────────────────────────────
+let playCue        = []      // media files queued to play after the current one
+let cueNow         = null    // media entry currently open in the HFS viewer
+let cueMediaActive = false   // current viewer item is tracked media (advance on close/end)
+let cueSuppress    = false   // ignore the next viewer-close caused by our own switch/stop
+let cueSuppressT   = null
+let cuePanelOpen   = false
 
 let ttsBuffer = '', ttsQueue = [], ttsSpeaking = false, ttsActive = false
 let micActive = false, micStream = null, mediaRec = null, audioChunks = []
 let audioCtx = null, analyser = null, silTimer = null, speechHeard = false
 
-// ── DOM helpers ───────────────────────────────────────────────────────────────
+// ── DOM helpers ────────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id)
 
 function on(id, ev, fn) {
@@ -80,16 +141,30 @@ function escHtml(t = '') {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
+// Shared code-block markup used by both the marked renderer and the no-marked
+// fallback, so the Copy/Download chrome can never drift between them.
+function codeBlockHTML(safeCode, safeLang) {
+  return (
+    `<div class="ai-code-block"><pre><code class="language-${safeLang}">${safeCode}</code></pre>` +
+    `<div class="ai-code-hdr"><span>${safeLang}</span>` +
+    // No inline onclick here: the buttons are wired by a delegated click
+    // listener on the messages container (see wire()). Inline handlers would be
+    // stripped by DOMPurify and were also interpolating the model-controlled
+    // language token into a JS string — delegation avoids both problems.
+    `<button type="button" class="ai-copy-btn" data-ai-code-action="copy">Copy</button>` +
+    `<button type="button" class="ai-copy-btn" data-ai-code-action="download">Download</button>` +
+    `</div></div>`
+  )
+}
+
 function formatBytes(b) {
   if (b < 1024) return b + ' B'
   if (b < 1048576) return (b / 1024).toFixed(1) + ' KB'
   return (b / 1048576).toFixed(1) + ' MB'
 }
 
-// ── marked.js loader ──────────────────────────────────────────────────────────
-// Loaded once, then cached. Falls back to a basic renderer if CDN is unavailable.
+// ── marked.js loader ──────────────────────────────────────────────────────
 let markedReady = null
-
 let purifyReady = null
 
 function loadDOMPurify() {
@@ -116,7 +191,7 @@ function loadMarked() {
     s.integrity = 'sha384-s6kP3Bv0CfX7gRMQJzlZzVGz7jX5ItJg9sOHYiS5MUgQ4s1kqCOHqJJuSjLIz+'
     s.crossOrigin = 'anonymous'
     s.onload = () => { configureMarked(); resolve(true) }
-    s.onerror = () => resolve(false)   // graceful degradation
+    s.onerror = () => resolve(false)
     document.head.appendChild(s)
   })
   return markedReady
@@ -130,34 +205,24 @@ function configureMarked() {
     headerIds: false,
     mangle: false,
   })
-  // Custom renderer: add copy/download buttons to code blocks
   const renderer = new window.marked.Renderer()
   renderer.code = function (code, lang) {
-    const safeLang = escHtml(lang || 'code')
-    const safeCode = escHtml(code)
-    return (
-      `<div class="ai-code-block">` +
-      `<pre><code class="language-${safeLang}">${safeCode}</code></pre>` +
-      `<div class="ai-code-hdr">` +
-      `<span>${safeLang}</span>` +
-      `<button class="ai-copy-btn" onclick="aiCopyCode(this)">Copy</button>` +
-      `<button class="ai-copy-btn" onclick="aiDownloadCode(this,'${safeLang}')">Download</button>` +
-      `</div></div>`
-    )
+    return codeBlockHTML(escHtml(code), escHtml(lang || 'code'))
   }
   window.marked.use({ renderer })
 }
 
 function renderMd(text) {
-  if (window.marked) {
+  // The marked pipeline must always be paired with DOMPurify: marked passes raw
+  // HTML through unsanitized, so this path is only used when BOTH libraries are
+  // present. If either failed to load (blocked CDN, SRI mismatch, offline), fall
+  // back to fallbackRenderMd, which escapes everything before building HTML —
+  // safe to inject regardless of sanitizer availability.
+  if (window.marked && window.DOMPurify) {
     try {
-      const html = window.marked.parse(text)
-      // Sanitize to prevent XSS from AI-generated HTML (e.g. prompt-injected payloads).
-      // DOMPurify strips dangerous tags/attributes while keeping safe markdown output intact.
-      return window.DOMPurify ? window.DOMPurify.sanitize(html) : html
+      return window.DOMPurify.sanitize(window.marked.parse(text))
     } catch (_) {}
   }
-  // Fallback: minimal renderer (no marked available)
   return fallbackRenderMd(text)
 }
 
@@ -180,23 +245,15 @@ function fallbackRenderMd(text) {
   html = html.replace(/\n/g, '<br>')
   html = html.replace(/\x02CB(\d+)\x02/g, (_, idx) => {
     const { lang, code } = codeBlocks[idx]
-    const safeLang = escHtml(lang || 'code')
-    return (
-      `<div class="ai-code-block"><pre><code>${escHtml(code)}</code></pre>` +
-      `<div class="ai-code-hdr"><span>${safeLang}</span>` +
-      `<button class="ai-copy-btn" onclick="aiCopyCode(this)">Copy</button>` +
-      `<button class="ai-copy-btn" onclick="aiDownloadCode(this,'${safeLang}')">Download</button>` +
-      `</div></div>`
-    )
+    return codeBlockHTML(escHtml(code), escHtml(lang || 'code'))
   })
   return html
 }
 
-// ── Code block actions (mobile-safe) ─────────────────────────────────────────
+// ── Code block actions ────────────────────────────────────────────────────
 window.aiCopyCode = function (btn) {
   const code = btn.closest('.ai-code-block').querySelector('code')
   const text = code.textContent || ''
-  // navigator.clipboard requires a secure context; fall back to execCommand
   if (navigator.clipboard && window.isSecureContext) {
     navigator.clipboard.writeText(text)
       .then(() => flashBtn(btn, 'Copied!', 'Copy'))
@@ -226,11 +283,16 @@ function flashBtn(btn, label, restore, ms = 1500) {
 window.aiDownloadCode = function (btn, lang) {
   const code = btn.closest('.ai-code-block').querySelector('code')
   const text = code.textContent || ''
+  if (!lang) {
+    // Delegated calls don't carry the language token; read it from the code
+    // element's `language-*` class instead (never from an inline JS string).
+    const m = /(?:^|\s)language-([^\s]+)/.exec(code.className || '')
+    lang = m ? m[1] : ''
+  }
   const ext  = LANG_EXT[(lang || '').toLowerCase()] || 'txt'
   mobileDownload(text, `code.${ext}`, 'text/plain')
 }
 
-// Mobile-safe download: uses a real anchor click; opens as blob URL on iOS
 function mobileDownload(text, filename, mime) {
   try {
     const blob = new Blob([text], { type: mime })
@@ -245,9 +307,7 @@ function mobileDownload(text, filename, mime) {
   }
 }
 
-// ── History capping ───────────────────────────────────────────────────────────
-// Keeps the system message + the most recent N non-system messages so the
-// context window doesn't grow unbounded across long conversations.
+// ── History capping ──────────────────────────────────────────────────────
 function cappedHistory() {
   const sys  = history.filter(m => m.role === 'system')
   const msgs = history.filter(m => m.role !== 'system')
@@ -255,105 +315,129 @@ function cappedHistory() {
   return [...sys, ...kept]
 }
 
-// ── Build HTML ────────────────────────────────────────────────────────────────
+// ── Build HTML ────────────────────────────────────────────────────────────
 function buildHTML() {
   const root = document.createElement('div')
   root.id = 'hfs-ai-root'
   root.innerHTML = `
-<button id="hfs-ai-btn" title="AI Assistant&#10;Alt+A — Hide / Show&#10;Right-Click — Reset Position">
+<button id="hfs-ai-btn" title="Assistant&#10;Alt+A — Hide / Show&#10;Hold or Right-Click — Reset Position">
   <svg viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/><circle cx="9" cy="14" r="1.5" fill="#fff" stroke="none"/><circle cx="15" cy="14" r="1.5" fill="#fff" stroke="none"/><path d="M9 18h6"/></svg>
   <div class="ai-online-dot" id="ai-dot"></div>
 </button>
 
-<div id="hfs-ai-panel">
-  <div id="hfs-ai-header">
-    <div class="ai-header-logo">
+<div id="hfs-ai-window">
+  <div id="hfs-ai-titlebar">
+    <div class="ai-window-title">
       <svg viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/><circle cx="9" cy="14" r="1.5" fill="#5b8af5" stroke="none"/><circle cx="15" cy="14" r="1.5" fill="#5b8af5" stroke="none"/><path d="M9 18h6"/></svg>
-      <span id="ai-model-trigger" title="Switch Model" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
-        <span id="hfs-ai-model-name">${escHtml(ollamaModel)}</span>
+      <span id="hfs-ai-model-name">${escHtml(ollamaModel)}</span>
+      <button class="ai-hdr-btn" id="ai-model-trigger" title="Switch Model">
         <svg class="ai-model-caret" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-      </span>
-      <div class="ai-status-pill" id="ai-status-pill" title="Ollama Status">
-        <div class="ai-status-dot" id="ai-status-dot"></div>
-        <span id="ai-status-txt">checking</span>
-      </div>
+      </button>
     </div>
-    <div id="ai-settings-wrap" style="display:contents">
+    
+    <div class="ai-titlebar-actions">
+      <!-- Visible while HFS is showing/playing a file (.dialog-backdrop.file-show is open) -->
+      <button class="ai-hdr-btn ai-stopshow-btn" id="ai-stopplay-btn" title="Stop Playing" style="display:none">
+        <svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/></svg>
+      </button>
+      <!-- Only shown once items are queued -->
+      <button class="ai-hdr-btn" id="ai-cue-btn" title="Cue" style="display:none">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+        <span class="ai-cue-count" id="ai-cue-count">0</span>
+      </button>
+      <!-- Always available: appearance (theme) is configurable even without a
+           model; the model-only sections are hidden while Ollama is offline. -->
       <button class="ai-hdr-btn" id="ai-settings-btn" title="Settings">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v2M12 20v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M2 12h2M20 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
       </button>
-      <div class="ai-dd ai-settings-dd" id="ai-settings-dd">
-        <div id="ai-persona-section">
-          <div class="ai-dd-hdr">Persona</div>
-          <div class="ai-dd-opt" data-persona="prompt1">
-            <span class="ai-dd-label">Prompt 1</span>
-            <span class="ai-dd-desc" id="ai-persona-desc-prompt1">Concise Technical</span>
-            <button class="ai-prompt-edit-btn" data-edit-persona="prompt1" title="Edit prompt">✎</button>
-          </div>
-          <div class="ai-dd-opt" data-persona="prompt2">
-            <span class="ai-dd-label">Prompt 2</span>
-            <span class="ai-dd-desc" id="ai-persona-desc-prompt2">Casual Friend</span>
-            <button class="ai-prompt-edit-btn" data-edit-persona="prompt2" title="Edit prompt">✎</button>
-          </div>
-          <div id="ai-prompt-editor" style="display:none;padding:8px;border-top:1px solid var(--ai-border);margin-top:6px">
-            <div class="ai-settings-lbl" id="ai-prompt-editor-label">Edit prompt</div>
-            <textarea id="ai-prompt-editor-text" rows="4" style="width:100%;box-sizing:border-box;resize:vertical;background:var(--ai-surface2);color:var(--ai-text);border:1px solid var(--ai-border);border-radius:4px;padding:6px;font-size:12px"></textarea>
-            <div style="display:flex;gap:6px;margin-top:6px">
-              <button id="ai-prompt-editor-save" class="ai-btn">Save</button>
-              <button id="ai-prompt-editor-reset" class="ai-btn">Reset to default</button>
-              <button id="ai-prompt-editor-cancel" class="ai-btn">Cancel</button>
-            </div>
-          </div>
-        </div>
-        <div id="ai-speak-section">
-          <div class="ai-dd-hdr" style="border-top:1px solid var(--ai-border);margin-top:6px;padding-top:10px">Speak</div>
-          <div class="ai-dd-opt" data-speak="off"><span class="ai-dd-label">Speak Off</span><span class="ai-dd-desc">No Speaking</span></div>
-          <div class="ai-dd-opt" data-speak="stream"><span class="ai-dd-label">Stream Speak</span><span class="ai-dd-desc">Reads While Generating</span></div>
-        </div>
-        <div id="ai-think-section">
-          <div class="ai-dd-hdr" style="border-top:1px solid var(--ai-border);margin-top:6px;padding-top:10px">Think Mode</div>
-          <div class="ai-dd-opt" data-think="off"><span class="ai-dd-label">Think Off</span><span class="ai-dd-desc">Standard Response</span></div>
-          <div class="ai-dd-opt" data-think="on"><span class="ai-dd-label">Think On</span><span class="ai-dd-desc">Extended Reasoning</span></div>
-        </div>
-        <div class="ai-dd-hdr" style="border-top:1px solid var(--ai-border);margin-top:6px;padding-top:10px">Theme</div>
-        <div class="ai-dd-opt" data-theme="hfs"><span class="ai-dd-label">HFS Theme</span><span class="ai-dd-desc">Match Site</span></div>
-        <div class="ai-dd-opt" data-theme="navy"><span class="ai-dd-label">Navy Theme</span><span class="ai-dd-desc">Fixed Navy</span></div>
-        <div id="ai-values-section">
-          <div class="ai-dd-hdr" style="border-top:1px solid var(--ai-border);margin-top:6px;padding-top:10px">Settings</div>
-          <div class="ai-settings-section">
-            <div class="ai-settings-lbl">Response (tokens, -1 = unlimited)</div>
-            <input type="number" id="ai-np-input" min="-1" max="8192" step="1"
-              style="width:100%;box-sizing:border-box;background:var(--ai-surface2);color:var(--ai-text);border:1px solid var(--ai-border);border-radius:4px;padding:6px;font-size:12px">
-          </div>
-          <div class="ai-settings-section">
-            <div class="ai-settings-lbl">Temperature (0 – 2)</div>
-            <input type="number" id="ai-tmp-input" min="0" max="2" step="0.05"
-              style="width:100%;box-sizing:border-box;background:var(--ai-surface2);color:var(--ai-text);border:1px solid var(--ai-border);border-radius:4px;padding:6px;font-size:12px">
-          </div>
-        </div>
-        <div class="ai-settings-section" style="flex-direction:row;gap:6px">
-          <button class="ai-proj-btn danger" onclick="aiResetDefaults()" style="flex:1">Defaults</button>
-        </div>
-      </div>
+      <button class="ai-hdr-btn" id="ai-history-btn" title="Chat History">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+      </button>
+      <button class="ai-hdr-btn" id="ai-newchat-btn" title="New Chat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
     </div>
-    <button class="ai-hdr-btn" id="ai-history-btn" title="Chat History">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-    </button>
-    <button class="ai-hdr-btn" id="ai-newchat-btn" title="New Chat">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-    </button>
-    <button class="ai-hdr-btn" id="ai-expand-btn" title="Expand To Fullscreen">
-      <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-    </button>
-    <button class="ai-hdr-btn" id="ai-close-btn" title="Close">
-      <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-    </button>
+    
+    <div class="ai-window-controls">
+      <button class="ai-win-btn" id="ai-maximize-btn" title="Maximize">
+        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
+      </button>
+      <button class="ai-win-btn" id="ai-close-btn" title="Close">
+        <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
   </div>
 
   <!-- Model popover -->
   <div id="hfs-ai-model-pop">
     <div class="ai-model-pop-hdr">Select Model</div>
     <div id="ai-model-list"></div>
+  </div>
+
+  <!-- Settings dropdown -->
+  <div class="ai-dd ai-settings-dd" id="ai-settings-dd">
+    <div id="ai-persona-section">
+      <div class="ai-dd-hdr">Persona</div>
+      <div class="ai-dd-opt" data-persona="prompt1">
+        <span class="ai-dd-label">Prompt 1</span>
+        <span class="ai-dd-desc" id="ai-persona-desc-prompt1">Concise Technical</span>
+        <button class="ai-prompt-edit-btn" data-edit-persona="prompt1" title="Edit prompt">✎</button>
+      </div>
+      <div class="ai-dd-opt" data-persona="prompt2">
+        <span class="ai-dd-label">Prompt 2</span>
+        <span class="ai-dd-desc" id="ai-persona-desc-prompt2">Casual Friend</span>
+        <button class="ai-prompt-edit-btn" data-edit-persona="prompt2" title="Edit prompt">✎</button>
+      </div>
+      <div id="ai-prompt-editor" style="display:none;padding:8px;border-top:1px solid var(--ai-border);margin-top:6px">
+        <div class="ai-settings-lbl" id="ai-prompt-editor-label">Edit prompt</div>
+        <textarea id="ai-prompt-editor-text" rows="4" style="width:100%;box-sizing:border-box;resize:vertical;background:var(--ai-surface2);color:var(--ai-text);border:1px solid var(--ai-border);border-radius:4px;padding:6px;font-size:12px"></textarea>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button id="ai-prompt-editor-save" class="ai-btn">Save</button>
+          <button id="ai-prompt-editor-reset" class="ai-btn">Reset to default</button>
+          <button id="ai-prompt-editor-cancel" class="ai-btn">Cancel</button>
+        </div>
+      </div>
+    </div>
+    <div id="ai-speak-section">
+      <div class="ai-dd-hdr" style="border-top:1px solid var(--ai-border);margin-top:6px;padding-top:10px">Speak</div>
+      <div class="ai-dd-opt" data-speak="off"><span class="ai-dd-label">Speak Off</span><span class="ai-dd-desc">No Speaking</span></div>
+      <div class="ai-dd-opt" data-speak="stream"><span class="ai-dd-label">Stream Speak</span><span class="ai-dd-desc">Reads While Generating</span></div>
+    </div>
+    <div id="ai-think-section">
+      <div class="ai-dd-hdr" style="border-top:1px solid var(--ai-border);margin-top:6px;padding-top:10px">Think Mode</div>
+      <div class="ai-dd-opt" data-think="off"><span class="ai-dd-label">Think Off</span><span class="ai-dd-desc">Standard Response</span></div>
+      <div class="ai-dd-opt" data-think="on"><span class="ai-dd-label">Think On</span><span class="ai-dd-desc">Extended Reasoning</span></div>
+    </div>
+    <div class="ai-dd-hdr" style="border-top:1px solid var(--ai-border);margin-top:6px;padding-top:10px">Theme</div>
+    <div class="ai-dd-opt" data-theme="hfs"><span class="ai-dd-label">HFS Theme</span><span class="ai-dd-desc">Match Site</span></div>
+    <div class="ai-dd-opt" data-theme="navy"><span class="ai-dd-label">Navy Theme</span><span class="ai-dd-desc">Fixed Navy</span></div>
+    <div class="ai-dd-opt" data-theme="emerald"><span class="ai-dd-label">Emerald Theme</span><span class="ai-dd-desc">Deep Green</span></div>
+    <div id="ai-values-section">
+      <div class="ai-dd-hdr" style="border-top:1px solid var(--ai-border);margin-top:6px;padding-top:10px">Settings</div>
+      <div class="ai-settings-section">
+        <div class="ai-settings-lbl">Response (tokens, -1 = unlimited)</div>
+        <input type="number" id="ai-np-input" min="-1" max="8192" step="1"
+          style="width:100%;box-sizing:border-box;background:var(--ai-surface2);color:var(--ai-text);border:1px solid var(--ai-border);border-radius:4px;padding:6px;font-size:12px">
+      </div>
+      <div class="ai-settings-section">
+        <div class="ai-settings-lbl">Temperature (0 – 2)</div>
+        <input type="number" id="ai-tmp-input" min="0" max="2" step="0.05"
+          style="width:100%;box-sizing:border-box;background:var(--ai-surface2);color:var(--ai-text);border:1px solid var(--ai-border);border-radius:4px;padding:6px;font-size:12px">
+      </div>
+    </div>
+    <div class="ai-settings-section" style="flex-direction:row;gap:6px">
+      <button class="ai-proj-btn danger" onclick="aiResetDefaults()" style="flex:1">Defaults</button>
+    </div>
+  </div>
+
+  <!-- Cue (play queue) panel -->
+  <div class="ai-dd ai-cue-panel" id="ai-cue-panel">
+    <div class="ai-dd-hdr" id="ai-cue-hdr">Cue</div>
+    <div id="ai-cue-now" class="ai-cue-now" style="display:none"></div>
+    <div id="ai-cue-list" class="ai-cue-list"></div>
+    <div class="ai-cue-actions">
+      <button class="ai-cue-btn-clear" id="ai-cue-clear-btn" style="display:none">Clear cue</button>
+    </div>
   </div>
 
   <!-- Chat history sidebar -->
@@ -377,8 +461,9 @@ function buildHTML() {
   <div id="hfs-ai-msgs">
     <div id="hfs-ai-empty">
       <svg viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/><circle cx="9" cy="14" r="1.5"/><circle cx="15" cy="14" r="1.5"/><path d="M9 18h6"/></svg>
-      <div id="hfs-ai-empty-title">AI Assistant</div>
-      <div id="hfs-ai-empty-sub">Ask me anything — or click the search button to search the internet</div>
+      <div id="hfs-ai-empty-title">Assistant</div>
+      <div id="hfs-ai-empty-sub">Use the file and search commands to search this server or the internet.</div>
+      <button type="button" class="ai-empty-srch" onclick="event.stopPropagation(); toggleSearchBalloon()">auto-search</button>
     </div>
   </div>
 
@@ -401,7 +486,7 @@ function buildHTML() {
         accept="image/*,.txt,.md,.json,.csv,.js,.ts,.py,.html,.css,.xml,.yaml,.yml,.sh,.log"
         style="display:none">
 
-      <button class="ai-input-btn" id="ai-search-btn" title="DuckDuckGo Search (Click) — AI Search (Hold)">
+      <button class="ai-input-btn" id="ai-search-btn" title="Search the web">
         <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
       </button>
       <textarea id="hfs-ai-textarea" placeholder="Message…" rows="1"></textarea>
@@ -434,11 +519,118 @@ function buildHTML() {
       </div>
     </div>
   </div>
+
+  <!-- Drag & drop overlay -->
+  <div id="hfs-ai-dropoverlay">
+    <div class="ai-dropoverlay-box">
+      <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+      <div>Drop files to attach</div>
+    </div>
+  </div>
 </div>`
   document.body.appendChild(root)
 }
 
-// ── Confirm dialog ────────────────────────────────────────────────────────────
+// ── Window controls ──────────────────────────────────────────────────────
+function togglePanel() {
+  if (isDragging) return;
+  panelOpen = !panelOpen;
+  const win = $('hfs-ai-window');
+
+  if (panelOpen) {
+    win.classList.add('open');
+
+    // Restore maximized state if it was saved
+    if (LS.getItem('ai_maximized') === '1') {
+      isMaximized = true;
+      win.classList.add('maximized');
+      const btn = $('ai-maximize-btn');
+      btn.innerHTML = `<svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="10" y1="14" x2="3" y2="21"/><line x1="21" y1="3" x2="14" y2="10"/></svg>`;
+      btn.title = 'Restore';
+    } else if (!isMaximized) {
+      // Restore saved size/position
+      const w = LS.getItem('ai_win_width');
+      const h = LS.getItem('ai_win_height');
+      const x = LS.getItem('ai_win_x');
+      const y = LS.getItem('ai_win_y');
+      if (w) win.style.width = w + 'px';
+      if (h) win.style.height = h + 'px';
+      if (x !== null && y !== null) {
+        win.style.left = x + 'px';
+        win.style.top = y + 'px';
+        win.style.right = 'auto';
+        win.style.bottom = 'auto';
+      }
+    }
+
+    $('hfs-ai-textarea').focus();
+    checkStatus();
+    checkWhisper();
+  } else {
+    closePanel()
+  }
+}
+
+function toggleMaximize(e) {
+  if (e) e.stopPropagation();
+  const win = $('hfs-ai-window');
+  const btn = $('ai-maximize-btn');
+  
+  // If panel is closed, open it first
+  if (!panelOpen) {
+    panelOpen = true;
+    win.classList.add('open');
+    // Restore saved size if not maximized
+    if (!isMaximized) {
+      const w = LS.getItem('ai_win_width');
+      const h = LS.getItem('ai_win_height');
+      if (w) win.style.width = w + 'px';
+      if (h) win.style.height = h + 'px';
+    }
+  }
+  
+  isMaximized = !isMaximized;
+  win.classList.toggle('maximized', isMaximized);
+  
+  if (isMaximized) {
+    btn.innerHTML = `<svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="10" y1="14" x2="3" y2="21"/><line x1="21" y1="3" x2="14" y2="10"/></svg>`;
+    btn.title = 'Restore';
+    LS.setItem('ai_maximized', '1');
+  } else {
+    btn.innerHTML = `<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>`;
+    btn.title = 'Maximize';
+    LS.removeItem('ai_maximized');
+    // Restore saved size
+    const w = LS.getItem('ai_win_width');
+    const h = LS.getItem('ai_win_height');
+    if (w) win.style.width = w + 'px';
+    if (h) win.style.height = h + 'px';
+  }
+}
+
+function closePanel() {
+  panelOpen = false;
+  const win = $('hfs-ai-window');
+  win.classList.remove('open', 'maximized');
+
+  // Reset states
+  isMaximized = false;
+  LS.removeItem('ai_maximized');
+
+  // Save position/size
+  const rect = win.getBoundingClientRect();
+  LS.setItem('ai_win_width', Math.round(rect.width));
+  LS.setItem('ai_win_height', Math.round(rect.height));
+  LS.setItem('ai_win_x', Math.round(rect.left));
+  LS.setItem('ai_win_y', Math.round(rect.top));
+
+  // Reset maximize button
+  const btn = $('ai-maximize-btn');
+  btn.innerHTML = `<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>`;
+  btn.title = 'Maximize';
+}
+
+// ── Confirm dialog ──────────────────────────────────────────────────────
 function askConfirm(title, msg, okLabel = 'Confirm') {
   return new Promise(resolve => {
     confirmResolve = resolve
@@ -453,23 +645,28 @@ window.confirmResolve = function (v) {
   if (confirmResolve) { confirmResolve(v); confirmResolve = null }
 }
 
-// ── Error banner ──────────────────────────────────────────────────────────────
+// ── Error banner ────────────────────────────────────────────────────────
 function showError(msg) {
-  $('hfs-ai-errtxt').textContent = msg
-  $('hfs-ai-error').classList.add('on')
+  const t = $('hfs-ai-errtxt'); if (t) t.textContent = msg
+  const b = $('hfs-ai-error');  if (b) b.classList.add('on')
 }
-function hideError() { $('hfs-ai-error').classList.remove('on') }
+function hideError() {
+  const b = $('hfs-ai-error')
+  if (b) b.classList.remove('on')
+}
 
-// ── Status / model ────────────────────────────────────────────────────────────
+// ── Status / model ──────────────────────────────────────────────────────
 async function checkStatus() {
-  $('ai-status-dot').className = 'ai-status-dot'
-  $('ai-status-txt').textContent = 'checking'
+  // The bubble may not exist yet (or may be hidden when Require login is on and
+  // the visitor is a guest) while the 30 s polling interval still runs — guard
+  // every DOM access so a missing element can never throw out of this function.
+  hideModelName()
+  const dot = $('ai-dot')
   try {
     const r = await fetch(OLLAMA_HOST + '/api/tags', { signal: AbortSignal.timeout(6000) })
     if (!r.ok) throw new Error(`HTTP ${r.status}`)
-    $('ai-status-dot').className   = 'ai-status-dot online'
-    $('ai-status-txt').textContent = 'online'
-    $('ai-dot').className          = 'ai-online-dot on'
+    aiOnline = true
+    if (dot) dot.className = 'ai-online-dot on'
     hideError()
     if (!ollamaModel) {
       const d     = await r.json()
@@ -477,14 +674,55 @@ async function checkStatus() {
       if (first) {
         ollamaModel = first
         LS.setItem('ai_model', first)
-        $('hfs-ai-model-name').textContent = first
+        const nameEl = $('hfs-ai-model-name')
+        if (nameEl) nameEl.textContent = first
       }
     }
+    showModelName()
   } catch (_) {
-    $('ai-status-dot').className   = 'ai-status-dot error'
-    $('ai-status-txt').textContent = 'offline'
-    $('ai-dot').className          = 'ai-online-dot'
+    aiOnline = false
+    if (dot) dot.className = 'ai-online-dot'
+    hideModelName()
+  } finally {
+    updateEmptyState()
+    applyAdminLocks()
   }
+}
+
+function showModelName() {
+  const name = $('hfs-ai-model-name')
+  const trig = $('ai-model-trigger')
+  if (name) name.style.display = ''
+  if (trig) trig.style.display = ''
+}
+
+function hideModelName() {
+  const name = $('hfs-ai-model-name')
+  const trig = $('ai-model-trigger')
+  if (name) name.style.display = 'none'
+  if (trig) trig.style.display = 'none'
+}
+
+// ── Ollama-optional (graceful fallback) ───────────────────────────────────
+// The plugin works fully on servers without Ollama: server-file commands and
+// web search never need a model. When no model is reachable the interface
+// stays neutral — it never announces the model is offline, it only points
+// users at the file and web search features that work without one.
+const NO_MODEL_CONTENT = 'I can search this server and the web for you. Type a file command such as "play inception" or start with a search word such as "news", or click auto-search to see the file and web search commands.'
+function updateEmptyState() {
+  const sub = $('hfs-ai-empty-sub')
+  if (!sub) return
+  sub.textContent = aiOnline
+    ? 'AI model connected. Ask me anything, or use the file and search commands to search this server or internet.'
+    : 'Use the file and search commands to search this server or the internet.'
+}
+function showNoModelNotice(bubble) {
+  bubble.style.whiteSpace = 'normal'
+  bubble.innerHTML =
+    '<div class="ai-web-note">I can search this server and the web for you — ' +
+    'type a file command like <b>play inception</b> or start with a search word like <b>news</b>, ' +
+    'or click <span class="ai-search-trigger" onclick="event.stopPropagation(); toggleSearchBalloon()">auto-search</span> ' +
+    'to see the file and web search commands.</div>'
 }
 setInterval(checkStatus, 30000)
 
@@ -524,41 +762,7 @@ function toggleModelPop() {
   if (open) populateModels()
 }
 
-// ── Panel open / close / fullscreen ──────────────────────────────────────────
-function togglePanel() {
-  if (isDragging) return
-  panelOpen = !panelOpen
-  $('hfs-ai-panel').classList.toggle('open', panelOpen)
-  if (panelOpen) { $('hfs-ai-textarea').focus(); checkStatus() }
-}
-
-function toggleFullscreen() {
-  isFullscreen = !isFullscreen
-  const panel = $('hfs-ai-panel')
-  panel.classList.toggle('fullscreen', isFullscreen)
-  const btn = $('ai-expand-btn')
-  btn.title = isFullscreen ? 'Shrink' : 'Expand To Fullscreen'
-  btn.querySelector('svg').innerHTML = isFullscreen
-    ? '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="10" y1="14" x2="3" y2="21"/><line x1="21" y1="3" x2="14" y2="10"/>'
-    : '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>'
-  if (isFullscreen) {
-    if (panel.style.left) {
-      LS.setItem('ai_panel_x', parseInt(panel.style.left))
-      LS.setItem('ai_panel_y', parseInt(panel.style.top))
-    }
-    panel.style.left = panel.style.top = panel.style.right = panel.style.bottom = ''
-    initSettingsSliders()
-  } else {
-    const sx = LS.getItem('ai_panel_x'), sy = LS.getItem('ai_panel_y')
-    if (sx !== null && sy !== null) {
-      panel.style.right = panel.style.bottom = 'auto'
-      panel.style.left = sx + 'px'
-      panel.style.top  = sy + 'px'
-    }
-  }
-}
-
-// ── Message rendering ─────────────────────────────────────────────────────────
+// ── Message rendering ────────────────────────────────────────────────────
 function scrollBottom(force) {
   const box = $('hfs-ai-msgs')
   if (force || !userScrolledUp) box.scrollTop = box.scrollHeight
@@ -577,6 +781,7 @@ function appendUserMsg(text, atts) {
     }
   })
   g.innerHTML = `<div class="ai-msg-label">You</div><div class="ai-msg-bubble">${html}${escHtml(text)}</div>`
+  g._aiText = text || ''   // plain text, used by press-and-hold "load into input"
   $('hfs-ai-msgs').appendChild(g)
   scrollBottom()
 }
@@ -602,10 +807,12 @@ function appendAiMsg() {
 
   return {
     bubble,
-    finalise(text, stats) {
-      bubble.innerHTML = renderMd(text)
-      // Override white-space set by CSS for rendered markdown
-      bubble.style.whiteSpace = 'normal'
+    finalise(text, stats, target) {
+      // `target` lets the final markdown render into a nested answer element
+      // (e.g. beneath a web-results list) instead of overwriting the bubble.
+      const el = target || bubble
+      el.innerHTML = renderMd(text)
+      el.style.whiteSpace = 'normal'
       if (stats) {
         const tps = stats.eval_duration
           ? (stats.eval_count / (stats.eval_duration / 1e9)).toFixed(1)
@@ -617,13 +824,13 @@ function appendAiMsg() {
           stats.eval_count        != null ? `<span>response <b>${stats.eval_count}</b></span>`      : '',
           tps                             ? `<span><b>${tps}</b> tok/s</span>`                       : '',
         ].filter(Boolean).join('')
-        bubble.appendChild(bar)
+        el.appendChild(bar)
       }
     },
   }
 }
 
-// ── Attachments ───────────────────────────────────────────────────────────────
+// ── Attachments ──────────────────────────────────────────────────────────
 function resizeImg(file, cb) {
   const img = new Image()
   const url = URL.createObjectURL(file)
@@ -680,7 +887,59 @@ function renderAttBar() {
 window.removeAtt = function (i) { attachments.splice(i, 1); renderAttBar() }
 function clearAtts() { attachments = []; renderAttBar(); $('ai-file-input').value = '' }
 
-// ── Chat persistence ──────────────────────────────────────────────────────────
+// ── Drag & drop ─────────────────────────────────────────────────────────
+function initDragDrop() {
+  const win = $('hfs-ai-window')
+  const overlay = $('hfs-ai-dropoverlay')
+  let dragDepth = 0
+
+  function hasFiles(e) {
+    return Array.from(e.dataTransfer?.types || []).includes('Files')
+  }
+
+  function showOverlay() {
+    overlay.classList.add('on')
+    win.classList.add('dragover')
+  }
+  function hideOverlay() {
+    overlay.classList.remove('on')
+    win.classList.remove('dragover')
+  }
+
+  win.addEventListener('dragenter', e => {
+    if (!hasFiles(e)) return
+    e.preventDefault()
+    dragDepth++
+    showOverlay()
+  })
+
+  win.addEventListener('dragover', e => {
+    if (!hasFiles(e)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+  })
+
+  win.addEventListener('dragleave', e => {
+    if (!hasFiles(e)) return
+    e.preventDefault()
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (dragDepth === 0) hideOverlay()
+  })
+
+  win.addEventListener('drop', e => {
+    if (!hasFiles(e)) return
+    e.preventDefault()
+    dragDepth = 0
+    hideOverlay()
+    const files = e.dataTransfer.files
+    if (files && files.length) handleFiles(files)
+  })
+
+  // Safety: clear overlay if drag ends outside the window
+  document.addEventListener('dragend', hideOverlay)
+}
+
+// ── Chat persistence ────────────────────────────────────────────────────
 function genChatId() { return 'chat-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7) }
 function makeChatTitle(text) { return text.replace(/[^\w\s]/g, '').trim().slice(0, 50) || 'Chat' }
 
@@ -688,7 +947,6 @@ function detectGuest() {
   try { isGuest = !HFS.state.username } catch { isGuest = true }
 }
 
-// localStorage storage (guests)
 function lsSaveChat(id, title, messages) {
   const all = lsGetAllChats()
   all[id] = { id, title, messages, lastActive: Date.now(), messageCount: messages.filter(m => m.role !== 'system').length }
@@ -704,6 +962,17 @@ function lsGetChat(id)     { return lsGetAllChats()[id] || null }
 function lsDeleteChat(id)  { const all = lsGetAllChats(); delete all[id]; try { LS.setItem(LS_CHATS_KEY, JSON.stringify(all)) } catch (_) {} }
 function lsDeleteAllChats(){ try { LS.removeItem(LS_CHATS_KEY) } catch (_) {} }
 
+// Images are excluded from SAVED chats. When a chat is reloaded its user
+// messages are re-rendered from text only (appendUserMsg is called with no
+// attachments), so the multi-hundred-KB base64 blobs would never be shown
+// again — persisting them only inflates storage and trips the server's chat
+// body cap (and localStorage's quota for guests). The live in-memory session
+// keeps them, so nothing about the current conversation changes — only what
+// is written to disk/localStorage.
+function persistableMessages(msgs) {
+  return msgs.map(m => (m && m.images) ? { ...m, images: undefined } : m)
+}
+
 async function saveChat() {
   detectGuest()
   const userMsgs = history.filter(m => m.role !== 'system')
@@ -713,14 +982,15 @@ async function saveChat() {
   const title     = firstUser ? makeChatTitle(typeof firstUser.content === 'string' ? firstUser.content : '') : 'Chat'
   const si        = $('hfs-ai-saveindicator')
   if (si) { si.classList.add('on'); setTimeout(() => si.classList.remove('on'), 1200) }
+  const stored = persistableMessages(history)
   if (isGuest) {
-    lsSaveChat(currentChatId, title, history)
+    lsSaveChat(currentChatId, title, stored)
   } else {
     try {
       const r = await fetch(AI + '/chat/' + encodeURIComponent(currentChatId), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, messages: history }),
+        body: JSON.stringify({ title, messages: stored }),
       })
       if (!r.ok) showError(`Save failed: HTTP ${r.status}`)
     } catch (err) {
@@ -730,7 +1000,7 @@ async function saveChat() {
 }
 function schedSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveChat, SAVE_DEBOUNCE) }
 
-// ── Chat history sidebar ──────────────────────────────────────────────────────
+// ── Chat history sidebar ─────────────────────────────────────────────────
 async function loadChatList() {
   detectGuest()
   if (isGuest) {
@@ -859,10 +1129,31 @@ window.deleteAllChats = async function () {
   await loadChatList()
 }
 
-// ── Send message ──────────────────────────────────────────────────────────────
-let searchMode = false
+// Reads an Ollama streaming response (newline-delimited JSON). `onChunk`
+// receives each content piece as it arrives, `onDone` the final done frame.
+// Reader/network errors propagate to the caller's existing error handling.
+async function streamOllama(res, { onChunk, onDone } = {}) {
+  const reader = res.body.getReader()
+  const dec    = new TextDecoder()
+  let partial  = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    partial += dec.decode(value, { stream: true })
+    const lines = partial.split('\n')
+    partial     = lines.pop()
+    for (const line of lines) {
+      if (!line.trim()) continue
+      let j
+      try { j = JSON.parse(line) } catch { continue }
+      if (j.message?.content && onChunk) await onChunk(j.message.content)
+      if (j.done && onDone) onDone(j)
+    }
+  }
+}
 
-async function sendMessage() {
+// ── Send message ─────────────────────────────────────────────────────────
+async function sendMessage(forceSearch = false) {
   const ta   = $('hfs-ai-textarea')
   const text = ta.value.trim()
   if (!text || isStreaming) return
@@ -874,8 +1165,12 @@ async function sendMessage() {
   let textContent   = text
   if (files.length) textContent = files.map(f => `File: ${f.name}\n\`\`\`\n${f.content}\n\`\`\``).join('\n\n') + '\n\n' + textContent
 
-  const doSearch = searchMode || shouldAutoSearch(text)
-  if (doSearch) { searchMode = false; $('ai-search-btn').classList.remove('on') }
+  const fileMatch = matchFileCommand(text)
+  const doFileSearch = !!fileMatch
+  const doSearch = !doFileSearch && (forceSearch || shouldAutoSearch(text))
+  // What is actually sent to DuckDuckGo (and given to the AI): a leading
+  // directive like "look up" is removed; topic words like "weather" are kept.
+  const searchQuery = doSearch ? stripSearchDirective(text) : text
 
   const userMsg = images.length ? { role: 'user', content: textContent, images } : { role: 'user', content: textContent }
   ta.value = ''; ta.style.height = 'auto'; userScrolledUp = false
@@ -883,42 +1178,140 @@ async function sendMessage() {
 
   const { bubble, finalise } = appendAiMsg()
 
-  // Web search
-  let searchSysMsg = null
+  // File search
+  if (doFileSearch) {
+    isStreaming = true; setSendUI(true)
+    const phase = bubble.querySelector('.ai-typing-phase')
+    let results = [], errText = null
+    // Wire the send button's stop action to cancel an in-progress server search.
+    abortCtrl = new AbortController()
+    const signal = abortCtrl.signal
+    try {
+      if (phase) phase.textContent = 'searching server…'
+      results = await hfsFileSearch(fileMatch.rest, fileMatch.kind, signal)
+      if (results.length && fileMatch.autoOpen) playEntryNow(results[0])
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        errText = 'Search stopped.'
+      } else {
+        showError('File search failed: ' + err.message)
+        errText = 'File search failed: ' + err.message
+      }
+    } finally {
+      abortCtrl = null
+    }
+    if (errText) { bubble.style.whiteSpace = 'normal'; bubble.textContent = errText }
+    else renderFileActionResult(bubble, results, fileMatch.autoOpen)   // info behaves like list
+    // File-command searches/plays are a tool action, not conversation — keep
+    // them out of history so they aren't saved to chats or sent to the model.
+    isStreaming = false; setSendUI(false)
+    return
+  }
+
+  // Web search — fetch DuckDuckGo results only. Results are listed in the
+  // chat; when a model is reachable and grounding is on, the AI then answers
+  // using the results as context. With no model (or grounding off) it's a
+  // plain clickable list with a DuckDuckGo link.
+  let webResults = []   // structured { title, url, snippet }
+  let searchError = null
   if (doSearch) {
     try {
       const sr = await fetch(AI + '/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ q: text }),
+        body: JSON.stringify({ q: searchQuery }),
       })
       if (sr.ok) {
         const sd = await sr.json()
-        if (sd.context) searchSysMsg = { role: 'system', content: sd.context }
+        webResults = Array.isArray(sd.results) ? sd.results : []
       } else {
-        showError(`Search failed: HTTP ${sr.status}`)
+        searchError = `Search failed: HTTP ${sr.status}`
       }
     } catch (err) {
-      showError('Search failed: ' + err.message)
+      searchError = 'Search failed: ' + err.message
     }
   }
 
-  if (searchSysMsg) history.push(searchSysMsg)
   history.push(userMsg)
 
+  if (doSearch) {
+    bubble.style.whiteSpace = 'normal'
+    bubble.innerHTML = ''
+
+    if (searchError) {
+      showError(searchError)
+      bubble.innerHTML = `<span style="color:#ff6b6b">${escHtml(searchError)}</span>`
+      history.push({ role: 'assistant', content: searchError })
+    } else if (!webResults.length) {
+      const empty = document.createElement('div')
+      empty.className = 'ai-web-note'
+      empty.textContent = `No web results found for "${searchQuery}".`
+      bubble.appendChild(empty)
+      history.push({ role: 'assistant', content: `No web search results found for "${searchQuery}".` })
+    } else {
+      // Assistant response #1: the results list (kept available for follow-ups).
+      renderWebResults(bubble, webResults, searchQuery)
+      lastSearch = { query: searchQuery, results: webResults.slice() }
+      const listNote = `Showed ${webResults.length} web search result${webResults.length === 1 ? '' : 's'} for "${searchQuery}".`
+      history.push({ role: 'assistant', content: listNote })
+
+      // Assistant response #2 (separate bubble): grounded AI answer when enabled.
+      if (groundResults) {
+        // Confirm the model is reachable so a stale cached status doesn't
+        // silently skip the grounded answer.
+        if (!aiOnline) {
+          try {
+            const pr = await fetch(OLLAMA_HOST + '/api/tags', { signal: AbortSignal.timeout(2500) })
+            aiOnline = pr.ok
+            if (aiOnline) updateEmptyState()
+          } catch (_) { aiOnline = false }
+        }
+        if (aiOnline) {
+          const answer = await streamGroundedAnswer(searchQuery, webResults)
+          if (answer != null && answer.trim()) history.push({ role: 'assistant', content: answer })
+        }
+      }
+    }
+    schedSave()
+    scrollBottom(true)
+    return
+  }
+
+  // Graceful fallback for servers without Ollama: confirm the model is
+  // reachable before replying, so plain messages get a helpful notice instead
+  // of a raw connection error.
+  if (!aiOnline) {
+    let reachable = false
+    try {
+      const pr = await fetch(OLLAMA_HOST + '/api/tags', { signal: AbortSignal.timeout(3000) })
+      reachable = pr.ok
+    } catch (_) { reachable = false }
+    aiOnline = reachable
+    updateEmptyState()
+    if (!reachable) {
+      showNoModelNotice(bubble)
+      history.push({ role: 'assistant', content: NO_MODEL_CONTENT })
+      schedSave()
+      scrollBottom(true)
+      return
+    }
+  }
+
+  // Normal conversation (no search requested) — stream a reply from the model.
   isStreaming = true; setSendUI(true)
   abortCtrl   = new AbortController()
   let fullResp = '', firstChunk = true
   ttsBuffer = ''; ttsQueue = []; ttsSpeaking = false; ttsActive = speakMode === 'stream'
 
   try {
+    const chatMessages = buildChatMessages()
     const res = await fetch(OLLAMA_HOST + '/api/chat', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       signal:  abortCtrl.signal,
       body: JSON.stringify({
         model:      ollamaModel,
-        messages:   cappedHistory().filter(m => !(m.role === 'system' && !m.content)),
+        messages:   chatMessages,
         stream:     true,
         think:      thinkMode === 'on',
         keep_alive: '24h',
@@ -934,43 +1327,29 @@ async function sendMessage() {
       throw new Error(`Ollama error ${res.status}${detail ? ': ' + detail.slice(0, 200) : ''}`)
     }
 
-    const reader = res.body.getReader()
-    const dec    = new TextDecoder()
-    let partial  = ''
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      partial += dec.decode(value, { stream: true })
-      const lines = partial.split('\n')
-      partial     = lines.pop()   // keep incomplete line for next chunk
-      for (const line of lines) {
-        if (!line.trim()) continue
-        let j
-        try { j = JSON.parse(line) } catch { continue }
-        if (j.message?.content) {
-          if (firstChunk) {
-            const ph = bubble.querySelector('.ai-typing-phase')
-            if (ph) { ph.textContent = 'generating'; ph.style.color = '#5b8af5' }
-            await new Promise(r => setTimeout(r, 100))
-            bubble.innerHTML    = ''
-            bubble.style.whiteSpace = 'pre-wrap'
-            firstChunk          = false
-          }
-          fullResp += j.message.content
-          bubble.textContent = fullResp
-          bubble.appendChild(Object.assign(document.createElement('span'), { className: 'ai-stream-cursor' }))
-          scrollBottom()
-          if (speakMode === 'stream') feedTTS(j.message.content, false)
+    await streamOllama(res, {
+      onChunk: async (content) => {
+        if (firstChunk) {
+          const ph = bubble.querySelector('.ai-typing-phase')
+          if (ph) { ph.textContent = 'generating'; ph.style.color = 'var(--ai-accent)' }
+          await new Promise(r => setTimeout(r, 100))
+          bubble.innerHTML    = ''
+          bubble.style.whiteSpace = 'pre-wrap'
+          firstChunk          = false
         }
-        if (j.done) {
-          finalise(fullResp, j)
-          history.push({ role: 'assistant', content: fullResp })
-          if (speakMode === 'stream') feedTTS('', true)
-          schedSave()
-        }
-      }
-    }
+        fullResp += content
+        bubble.textContent = fullResp
+        bubble.appendChild(Object.assign(document.createElement('span'), { className: 'ai-stream-cursor' }))
+        scrollBottom()
+        if (speakMode === 'stream') feedTTS(content, false)
+      },
+      onDone: (j) => {
+        finalise(fullResp, j)
+        history.push({ role: 'assistant', content: fullResp })
+        if (speakMode === 'stream') feedTTS('', true)
+        schedSave()
+      },
+    })
   } catch (err) {
     if (err.name === 'AbortError') {
       window.speechSynthesis.cancel()
@@ -982,11 +1361,17 @@ async function sendMessage() {
         bubble.closest('.ai-msg-group')?.remove()
       }
     } else {
-      const userMsg2 = err.message.includes('Failed to fetch')
-        ? 'Cannot reach Ollama. Check host settings.'
-        : err.message
-      bubble.innerHTML = `<span style="color:#ff6b6b">⚠ ${escHtml(err.message)}</span>`
-      showError(userMsg2)
+      if (err instanceof TypeError || err.message.includes('Failed to fetch')) {
+        // Model became unreachable mid-reply — fall back gracefully.
+        aiOnline = false
+        updateEmptyState()
+        showNoModelNotice(bubble)
+        history.push({ role: 'assistant', content: NO_MODEL_CONTENT })
+        schedSave()
+      } else {
+        bubble.innerHTML = `<span style="color:#ff6b6b">⚠ ${escHtml(err.message)}</span>`
+        showError(err.message)
+      }
     }
   } finally {
     isStreaming     = false
@@ -998,6 +1383,140 @@ async function sendMessage() {
   }
 }
 
+// ── Search grounding helpers ─────────────────────────────────────────────
+// Builds the instructions + numbered results given to the model so it can
+// answer a question (or a follow-up) from the search results.
+function buildResultsContext(query, results, soft) {
+  const head = soft
+    ? `The user recently ran a web search for "${query}" and these results are in context. Answer the user's current message normally, but if it asks about these search results, base your answer on them and cite them by number where useful. Do not invent facts that are not present in the results.`
+    : `The user searched the web for "${query}". Answer their question using the search results below as your source of facts. If the results do not contain the answer, say so rather than guessing.`
+  const lines = results.map((r, i) => {
+    const t = (r.title || '(untitled)').trim()
+    const u = (r.url || '').trim()
+    const s = (r.snippet || '').trim().slice(0, GROUND_SNIPPET)
+    return `[${i + 1}] ${t}\n    ${u}\n    ${s}`
+  })
+  return `${head}\n\nSearch results:\n${lines.join('\n')}`
+}
+
+// Messages sent to the model for a normal chat turn. When grounding is on and
+// there is a recent web search, the latest results are injected as context so
+// plain follow-up questions can be answered against them.
+function buildChatMessages() {
+  const msgs = cappedHistory().filter(m => !(m.role === 'system' && !m.content))
+  if (groundResults && lastSearch && lastSearch.results && lastSearch.results.length) {
+    const ctx = { role: 'system', content: buildResultsContext(lastSearch.query, lastSearch.results, true) }
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'user') { msgs.splice(i, 0, ctx); break }
+    }
+  }
+  return msgs
+}
+
+// Visual/tooltip state for the search button's grounding toggle.
+function applyGroundUI() {
+  const btn = $('ai-search-btn')
+  if (!btn) return
+  btn.title = groundResults
+    ? 'Search Web (click) — Show Results Only (hold)'
+    : 'Search Web (click) — Let AI Read Them (hold)'
+  btn.classList.toggle('off', !groundResults)
+}
+
+// Press-and-hold (or right-click) the search button toggles grounding.
+window.toggleGrounding = function () {
+  groundResults = !groundResults
+  LS.setItem('ai_ground', groundResults ? 'on' : 'off')
+  applyGroundUI()
+}
+
+// Streams a grounded answer as its OWN assistant message (a separate response
+// below the results list) with Speak/stream-TTS support, exactly like a normal
+// reply. Returns the answer text (or null when nothing usable was produced).
+async function streamGroundedAnswer(query, results) {
+  isStreaming = true; setSendUI(true)
+  abortCtrl   = new AbortController()
+
+  // The answer gets its own assistant bubble so markdown, the Speak button,
+  // and stream-TTS all behave like a normal reply.
+  const { bubble, finalise } = appendAiMsg()
+  const phase = bubble.querySelector('.ai-typing-phase')
+  if (phase) phase.textContent = 'reading results…'
+
+  ttsBuffer = ''; ttsQueue = []; ttsSpeaking = false; ttsActive = speakMode === 'stream'
+  // Tone/style come from the persona default prompt already set in the chat
+  // interface; the context block below only supplies the results to answer from.
+  const persona  = history.filter(m => m.role === 'system').map(m => m.content || '').join('\n\n').trim()
+  const context  = buildResultsContext(query, results, false)
+  const messages = [
+    { role: 'system', content: [persona, context].filter(Boolean).join('\n\n') },
+    { role: 'user',   content: query },
+  ]
+
+  let fullResp = '', firstChunk = true
+  try {
+    const res = await fetch(OLLAMA_HOST + '/api/chat', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal:  abortCtrl.signal,
+      body: JSON.stringify({
+        model:      ollamaModel,
+        messages:   messages,
+        stream:     true,
+        think:      thinkMode === 'on',
+        keep_alive: '24h',
+        options:    numPredict !== -1 ? { num_predict: numPredict, temperature } : { temperature },
+      }),
+    })
+    if (!res.ok) {
+      let detail = ''
+      try { detail = await res.text() } catch (_) {}
+      throw new Error(`Ollama error ${res.status}${detail ? ': ' + detail.slice(0, 200) : ''}`)
+    }
+    await streamOllama(res, {
+      onChunk: async (content) => {
+        if (firstChunk) {
+          const ph = bubble.querySelector('.ai-typing-phase')
+          if (ph) { ph.textContent = 'generating'; ph.style.color = 'var(--ai-accent)' }
+          await new Promise(r => setTimeout(r, 100))
+          bubble.innerHTML = ''
+          bubble.style.whiteSpace = 'pre-wrap'
+          firstChunk = false
+        }
+        fullResp += content
+        bubble.textContent = fullResp
+        bubble.appendChild(Object.assign(document.createElement('span'), { className: 'ai-stream-cursor' }))
+        scrollBottom()
+        if (speakMode === 'stream') feedTTS(content, false)
+      },
+      onDone: (j) => {
+        finalise(fullResp, j)
+        if (speakMode === 'stream') feedTTS('', true)
+      },
+    })
+    if (firstChunk) { bubble.closest('.ai-msg-group')?.remove(); return null }
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      window.speechSynthesis.cancel()
+      if (fullResp) finalise(fullResp, null)
+      else bubble.closest('.ai-msg-group')?.remove()
+    } else if (err instanceof TypeError || (err && err.message.includes('Failed to fetch'))) {
+      aiOnline = false
+      updateEmptyState()
+      showNoModelNotice(bubble)
+      return null
+    } else {
+      if (fullResp) finalise(fullResp, null)
+      else bubble.innerHTML = `<span style="color:#ff6b6b">⚠ ${escHtml(err.message)}</span>`
+      showError('AI answer failed: ' + err.message)
+    }
+  } finally {
+    isStreaming = false; setSendUI(false); abortCtrl = null
+    scrollBottom(true); checkStatus()
+  }
+  return (fullResp && fullResp.trim()) ? fullResp : null
+}
+
 function setSendUI(streaming) {
   $('ai-send-icon').style.display = streaming ? 'none' : ''
   $('ai-stop-icon').style.display = streaming ? '' : 'none'
@@ -1006,11 +1525,11 @@ function setSendUI(streaming) {
 
 function handleSendStop() {
   if (isStreaming) { if (abortCtrl) abortCtrl.abort() }
-  else if (!$('hfs-ai-textarea').value.trim() && !attachments.length) { if (!SRV.disableWhisper) toggleMic() }
+  else if (!$('hfs-ai-textarea').value.trim() && !attachments.length) { if (whisperEnabled()) toggleMic() }
   else sendMessage()
 }
 
-// ── TTS ───────────────────────────────────────────────────────────────────────
+// ── TTS ──────────────────────────────────────────────────────────────────
 function getVoice() {
   const v = window.speechSynthesis.getVoices()
   return v.find(x => x.lang.startsWith('en')) || v[0] || null
@@ -1077,8 +1596,26 @@ window.aiToggleSpeak = function (btn) {
     : (window.speechSynthesis.onvoiceschanged = () => { window.speechSynthesis.onvoiceschanged = null; doSpeak() })
 }
 
-// ── Mic / Whisper ─────────────────────────────────────────────────────────────
+// ── Mic / Whisper ───────────────────────────────────────────────────────
+function whisperEnabled() { return !SRV.disableWhisper && whisperOnline }
+function applyWhisperUI() {
+  const on = whisperEnabled()
+  const h = $('ai-mic-hint'); if (h) h.style.display = on ? '' : 'none'
+  const i = $('ai-mic-icon'); if (i) i.style.display = 'none'
+}
+async function checkWhisper() {
+  if (SRV.disableWhisper) { whisperOnline = false; applyWhisperUI(); return }
+  let up = false
+  try {
+    const r = await fetch(WHISPER_URL, { method: 'GET', signal: AbortSignal.timeout(4000) })
+    const d = await r.json().catch(() => ({}))
+    up = !!(d && d.up)
+  } catch (_) { up = false }
+  whisperOnline = up
+  applyWhisperUI()
+}
 async function toggleMic() {
+  if (!whisperEnabled()) return
   if (micActive) stopMic(false)
   else await startMic()
 }
@@ -1141,12 +1678,19 @@ async function transcribe(blob, mime) {
     const tx = (d.text || '').trim()
     if (tx) {
       const ta = $('hfs-ai-textarea')
-      ta.value += (ta.value.length && !ta.value.endsWith(' ') ? ' ' : '') + tx
-      ta.dispatchEvent(new Event('input'))
+      ta.value += (ta.value.length && !ta.value.endsWith(' ') ? ' ' : '') + tx;
+      ta.dispatchEvent(new Event('input'));
       setTimeout(() => sendMessage(), 0)
     }
   } catch (err) {
-    showError('Whisper failed: ' + err.message)
+    const down = err instanceof TypeError || err.message.includes('Failed to fetch') || err.message.includes('502')
+    if (down) {
+      whisperOnline = false
+      applyWhisperUI()
+      showError('Voice input unavailable — no Whisper server is connected.')
+    } else {
+      showError('Whisper failed: ' + err.message)
+    }
   } finally {
     resetMic()
   }
@@ -1158,49 +1702,819 @@ function resetMic() {
   $('ai-send-icon').style.display = ''
 }
 
-// ── Web search ────────────────────────────────────────────────────────────────
-window.openDDG = function () {
-  const q = $('hfs-ai-textarea').value.trim() || (history.filter(m => m.role === 'user').slice(-1)[0]?.content || '')
-  window.open('https://duckduckgo.com/?q=' + encodeURIComponent(q), '_blank')
-}
-window.toggleSearchMode = function (e) {
-  if (e) e.preventDefault()
-  searchMode = !searchMode
-  $('ai-search-btn').classList.toggle('on', searchMode)
-  $('ai-search-btn').title = searchMode
-    ? 'AI Search: On — Hold To Toggle Off'
-    : 'DuckDuckGo Search (Click) — AI Search (Hold)'
-}
-window.toggleSearchBalloon = function () {
+// ── Web search (search icon → explicit in-chat search) ──────────────────
+// The search icon runs an explicit web search: the typed text is searched and
+// the DuckDuckGo results are listed right in the chat (no new tab). This goes
+// through the normal sendMessage() web-search path with forceSearch = true, so
+// the query is recorded, saved, and cleared exactly like a typed search.
+window.toggleSearchBalloon = async function () {
+  const b = $('ai-srch-balloon')
+  if (!b) return
+  // Closing: just hide — no server round-trip needed.
+  if (b.classList.contains('on')) { b.classList.remove('on'); return }
+  // Opening: pull the latest admin config first so the balloon always shows
+  // what is currently configured, then render it.
+  await refreshSearchConfig()
   buildSearchBalloon()
-  $('ai-srch-balloon').classList.toggle('on')
+  b.classList.add('on')
+}
+// One-line meaning for each built-in file command, shown in the auto-search
+// help balloon. Custom commands added via the admin config fall back to a
+// generic description.
+const FILE_COMMAND_DESC = {
+  play: 'plays best audio/video match',
+  open: 'opens best match (documents by default)',
+  show: 'shows best image',
+  list: 'lists matches, nothing opens',
+  watch: 'plays best video match',
+  listen: 'plays best audio match',
+  view: 'shows best image',
+  read: 'opens best document',
+  info: 'lists matches with kind/size/path, nothing opens',
+}
+
+// Every type-modifier word from the current admin config (movie, song,
+// picture, pdf, …), so users can see all the ways to narrow a file command to
+// a specific kind — not just a sample.
+function buildTypeWordChips() {
+  const chips = []
+  for (const words of Object.values(FILE_TYPE_MODIFIERS)) {
+    for (const w of words) chips.push(`<span class="ai-kw">${escHtml(w)}</span>`)
+  }
+  return chips.join(' ')
+}
+
+// Shared, single-source builders for command help — used by BOTH the
+// auto-search balloon and the "no model" reply message, so the whole command
+// list is defined once and can never drift between the two places.
+function patternChipsHTML(patterns) {
+  return patterns.map(p => `<span class="ai-kw">${escHtml(p.label)}</span>`).join(' ')
+}
+// Compact grouped rows so the balloon stays short: related commands (and their
+// aliases) share one row. Any word not covered by a group gets its own row.
+const FILE_CMD_GROUPS = [
+  { words: ['play', 'watch', 'listen'], desc: 'plays audio/video' },
+  { words: ['open', 'read'],            desc: 'shows best documents' },
+  { words: ['show', 'view'],            desc: 'shows best images' },
+  { words: ['list', 'info'],            desc: 'shows a list — no auto play' },
+]
+function fileCommandsHelpHTML() {
+  const rows = FILE_CMD_GROUPS.map(g => {
+    const present = g.words.filter(w => FILE_COMMANDS.includes(w))
+    if (!present.length) return ''
+    // Each command word gets its own small box; the group description follows.
+    const chips = present.map(w => `<span class="ai-kw">${escHtml(w)}</span>`).join(' ')
+    return `<div class="ai-cmd-group">${chips}<span class="ai-cmd-desc">${escHtml(g.desc)}</span></div>`
+  })
+  FILE_COMMANDS.forEach(c => {
+    if (!FILE_CMD_GROUPS.some(g => g.words.includes(c)))
+      rows.push(`<div class="ai-cmd-group"><span class="ai-kw">${escHtml(c)}</span>` +
+        `<span class="ai-cmd-desc">${escHtml(FILE_COMMAND_DESC[c] || 'file search on this server')}</span></div>`)
+  })
+  return rows.join('')
+}
+function buildSearchHelpHTML() {
+  const groups = [
+    { label: 'SEARCH DIRECTIVE — start with one', html: patternChipsHTML(SEARCH_DIRECTIVE) },
+    { label: 'SEARCH TOPIC — start with one', html: patternChipsHTML(SEARCH_TOPIC) },
+  ]
+  // Only render groups that actually have triggers configured, so the balloon
+  // always reflects the current admin config and never shows empty sections.
+  let html = groups.filter(g => g.html).map(g => `<b>${g.label}</b>` + g.html).join('')
+
+  // File-command quick help: what each command does, plus how to narrow by type.
+  html += `<b>FILE COMMANDS — start with one</b>`
+  html += fileCommandsHelpHTML()
+
+  const typeChips = buildTypeWordChips()
+  if (typeChips) {
+    html += `<b>NARROW BY TYPE — add one after file command</b>${typeChips}`
+  }
+
+  html += `<div class="ai-balloon-tip">Clean keywords = better results. Leave out punctuation and extra words.</div>`
+  return html
 }
 function buildSearchBalloon() {
   const b = $('ai-srch-balloon'); if (!b) return
-  const groups = [
-    { label: 'Explicit commands', patterns: SEARCH_EXPLICIT },
-    { label: 'Recency signals',   patterns: SEARCH_RECENCY },
-    { label: 'Question patterns', patterns: SEARCH_QUESTIONS },
-    { label: 'Live data topics',  patterns: SEARCH_TOPICS },
-  ]
-  b.innerHTML = groups.map(g =>
-    `<b>${g.label}</b>` + g.patterns.map(p => `<span class="ai-kw">${escHtml(p.label)}</span>`).join(' ')
-  ).join('')
+  b.innerHTML = buildSearchHelpHTML()
 }
 
-// ── Auto-search keyword matching ──────────────────────────────────────────────
+// ── Auto-search keyword matching ──────────────────────────────────────
 function buildDefaultSearchPatterns(csv) {
   return csv.split(',').map(s => s.trim()).filter(Boolean).map(phrase => ({
-    re:    new RegExp('\\b' + phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+') + '\\b', 'i'),
+    // Anchored to the start of the message: Search command words/phrases only
+    // fire when the message begins with one of them.
+    re:    new RegExp('^\\s*' + phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+') + '\\b', 'i'),
     label: phrase,
   }))
 }
 function shouldAutoSearch(text) {
   const t = text.toLowerCase()
-  return [...SEARCH_EXPLICIT, ...SEARCH_RECENCY, ...SEARCH_QUESTIONS, ...SEARCH_TOPICS].some(({ re }) => re.test(t))
+  return SEARCH_TOPIC.some(({ re }) => re.test(t)) || SEARCH_DIRECTIVE.some(({ re }) => re.test(t))
 }
 
-// ── Persona ───────────────────────────────────────────────────────────────────
+// Removes a leading "directive" phrase (search / look up / find out / …) from a
+// message so it isn't sent to DuckDuckGo or given to the model. Topic commands
+// (news, weather, price of, …) are left in place. Falls back to the original
+// text if removing the directive would leave nothing to search.
+function stripSearchDirective(text) {
+  const t = text.trim()
+  for (const { re } of SEARCH_DIRECTIVE) {
+    const m = re.exec(t)
+    if (m) {
+      const rest = t.slice(m[0].length).replace(/^\s+/, '')
+      return rest || text
+    }
+  }
+  return text
+}
+
+// ── File command system ──────────────────────────────────────────────────
+function matchFileCommand(text) {
+  const t = text.trim()
+  for (const cmd of FILE_COMMANDS) {
+    const regex = new RegExp('^' + cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i')
+    const match = regex.exec(t)
+    if (match) {
+      const rest = t.slice(match[0].length).trim()
+      let kind = null
+      const lowerRest = rest.toLowerCase()
+      for (const [kindName, patterns] of Object.entries(MODIFIER_PATTERNS)) {
+        for (const { re } of patterns) {
+          if (re.test(lowerRest)) {
+            kind = kindName
+            break
+          }
+        }
+        if (kind) break
+      }
+      if (!kind && COMMAND_BEHAVIOR[cmd]) {
+        kind = COMMAND_BEHAVIOR[cmd].defaultKind
+      }
+      let searchQuery = rest
+      const allModifiers = Object.values(FILE_TYPE_MODIFIERS).flat()
+      for (const mod of allModifiers) {
+        searchQuery = searchQuery.replace(new RegExp('\\b' + mod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'gi'), '')
+      }
+      searchQuery = searchQuery.replace(/\s+/g, ' ').trim()
+      if (!searchQuery && rest) {
+        searchQuery = rest
+      }
+      return {
+        cmd: cmd,
+        kind: kind,
+        rest: searchQuery || '',
+        autoOpen: COMMAND_BEHAVIOR[cmd] ? COMMAND_BEHAVIOR[cmd].autoOpen : false
+      }
+    }
+  }
+  return null
+}
+
+// ── File search / open / play ─────────────────────────────────────────
+const FILE_STOPWORDS = new Set([
+  'a','an','the','me','my','please','can','you','could','would','for','of','to','file','files',
+  'video','audio','song','movie','episode','show','that','this','one','up','on','it','please,',
+  'let','see','from','picture','pictures','photo','photos','photograph','photographs',
+  'pic','pics','image','images','some','any'
+])
+
+function matchesKind(name, kindHint) {
+  if (!kindHint) return true
+  const k = fileKind(name)
+  if (kindHint === 'media') return k === 'audio' || k === 'video'
+  return k === kindHint
+}
+
+function extractFileQuery(rest) {
+  const full = rest.toLowerCase()
+    .replace(/[^\p{L}\p{N}\s._-]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const words = full.split(' ').filter(w => w && !FILE_STOPWORDS.has(w))
+  let title = full, qualifier = ''
+  const m = FILE_QUERY_CONNECTORS.exec(full)
+  if (m && m.index > 0 && m.index + m[0].length < full.length) {
+    title = full.slice(0, m.index).trim()
+    qualifier = full.slice(m.index + m[0].length).trim()
+  }
+  return { full, words, title, qualifier }
+}
+
+const FILE_QUERY_CONNECTORS = /\s+(?:by|from|in|inside|under)\s+/i
+
+// ── Cancellable HFS file searches ─────────────────────────────────────────
+// HFS.apiCall isn't abortable itself, so in-flight calls race against the
+// AbortController signal (giving instant stop feedback) and the search loops
+// check the signal between calls so no new requests start once cancelled.
+function searchAbortError() {
+  const e = new Error('Search stopped')
+  e.name = 'AbortError'
+  return e
+}
+function throwIfSearchAborted(signal) {
+  if (signal && signal.aborted) throw searchAbortError()
+}
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(searchAbortError()); return }
+    const onAbort = () => reject(searchAbortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      v => { signal.removeEventListener('abort', onAbort); resolve(v) },
+      e => { signal.removeEventListener('abort', onAbort); reject(e) }
+    )
+  })
+}
+
+async function hfsListRaw(params, signal) {
+  if (!window.HFS?.apiCall) return []
+  throwIfSearchAborted(signal)
+  let res
+  try {
+    res = await raceWithSignal(HFS.apiCall('get_file_list', params), signal)
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw err
+    console.warn('[hfs-ai] file list failed for', JSON.stringify(params), err)
+    return []
+  }
+  return Array.isArray(res) ? res : (res?.list || res?.entries || [])
+}
+
+async function hfsSearchRaw(term, signal) {
+  if (!term) return []
+  throwIfSearchAborted(signal)
+  const list = await hfsListRaw({ uri: '/', search: term, folders: false }, signal)
+  return list.filter(e => e && e.n && !e.n.endsWith('/'))
+}
+
+async function hfsSearchFolders(term, signal) {
+  if (!term) return []
+  throwIfSearchAborted(signal)
+  const list = await hfsListRaw({ uri: '/', search: term, folders: true }, signal)
+  return list.filter(e => e && e.n && e.n.endsWith('/'))
+}
+
+function scoreFileMatch(name, full, words, qualifier) {
+  const path = name.toLowerCase()
+  const base = path.split('/').filter(Boolean).pop() || path
+  let score = 0
+  if (full) {
+    if (base.includes(full)) score += 100
+    else if (path.includes(full)) score += 35
+  }
+  for (const w of words) {
+    if (base.includes(w)) score += 10
+    else if (path.includes(w)) score += 4
+  }
+  if (qualifier) {
+    const folderPath = path.slice(0, path.length - base.length)
+    if (folderPath.includes(qualifier) || base.includes(qualifier)) score += 60
+  }
+  score -= base.length * 0.05
+  return score
+}
+
+function scoreFolderMatch(path, words) {
+  const p = path.toLowerCase()
+  let score = 0, hits = 0
+  for (const w of words) if (p.includes(w)) { score += 10; hits++ }
+  if (hits > 1) score += 15 * (hits - 1)
+  score -= p.length * 0.01
+  return score
+}
+
+async function findMatchingFolders(words, signal) {
+  if (!words.length) return []
+  const merged = new Map()
+  for (const w of words) {
+    throwIfSearchAborted(signal)
+    const res = await hfsSearchFolders(w, signal)
+    for (const e of res) if (!merged.has(e.n)) merged.set(e.n, e)
+  }
+  return [...merged.values()]
+    .map(e => ({ e, score: scoreFolderMatch(e.n, words) }))
+    .filter(r => r.score > 0)
+    .sort((a, b) => b.score - a.score)
+}
+
+function childUri(parentUri, entry) {
+  if (entry.uri) {
+    let u = entry.uri
+    if (!/^https?:\/\//i.test(u) && !u.startsWith('/')) u = '/' + u
+    const prefix = window.HFS?.prefixUrl || ''
+    if (prefix && !u.startsWith(prefix)) u = prefix + u
+    return u
+  }
+  const base = parentUri.endsWith('/') ? parentUri : parentUri + '/'
+  const name = entry.n.replace(/\/$/, '').split('/').pop()
+  return base + encodeURIComponent(name) + (entry.n.endsWith('/') ? '/' : '')
+}
+
+async function collectFilesRecursive(folderUri, kindHint, depth = 2, signal) {
+  const list = await hfsListRaw({ uri: folderUri, folders: true }, signal)
+  const files = [], subfolders = []
+  for (const e of list) {
+    if (!e || !e.n) continue
+    const uri = childUri(folderUri, e)
+    if (e.n.endsWith('/')) subfolders.push(uri)
+    else files.push({ ...e, uri })
+  }
+  let out = files.filter(e => matchesKind(e.n, kindHint))
+  if (depth > 0) {
+    for (const sub of subfolders.slice(0, 5)) {
+      throwIfSearchAborted(signal)
+      out = out.concat(await collectFilesRecursive(sub, kindHint, depth - 1, signal))
+    }
+  }
+  return out
+}
+
+async function hfsFileSearch(query, kindHint, signal) {
+  throwIfSearchAborted(signal)
+  const { full, words, title, qualifier } = extractFileQuery(query)
+  const searchPhrase = qualifier ? title : full
+  // Keep numeric tokens too (e.g. "2" in "epic vader 2") so a file containing
+  // that exact number outranks a near-identical one ("vader 3").
+  const significant = words.filter(w => w !== qualifier && (w.length >= 3 || /^\d+$/.test(w)))
+  if (qualifier && qualifier.length >= 3 && !significant.includes(qualifier))
+    significant.push(qualifier)
+  const probeWords = significant.slice(0, 8)
+
+  let candidates = searchPhrase ? await hfsSearchRaw(searchPhrase, signal) : []
+  if (!candidates.length && probeWords.length) {
+    const merged = new Map()
+    for (const w of probeWords) {
+      throwIfSearchAborted(signal)
+      const res = await hfsSearchRaw(w, signal)
+      for (const e of res) if (!merged.has(e.n)) merged.set(e.n, e)
+    }
+    candidates = [...merged.values()]
+  }
+  candidates = candidates.filter(e => matchesKind(e.n, kindHint))
+
+  const scored = candidates.map(e => ({ e, score: scoreFileMatch(e.n, searchPhrase, significant, qualifier) }))
+  const strongHit = scored.some(r => r.score >= 100)
+
+  if (!strongHit && probeWords.length) {
+    throwIfSearchAborted(signal)
+    const folderHits = await findMatchingFolders(probeWords, signal)
+    for (const { e: folder, score: folderScore } of folderHits.slice(0, 2)) {
+      throwIfSearchAborted(signal)
+      const inside = await collectFilesRecursive(fileEntryUri(folder), kindHint, 2, signal)
+      for (const file of inside) {
+        if (scored.some(r => r.e.n === file.n && r.e.uri === file.uri)) continue
+        scored.push({ e: file, score: folderScore + Math.max(0, scoreFileMatch(file.n, searchPhrase, significant, qualifier)) })
+      }
+    }
+  }
+
+  if (!scored.length) return []
+
+  // Return every collected match, up to the admin's FILE_SEARCH_TOTAL max. The
+  // renderer lists them all in the scrollable result panel.
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .map(r => r.e)
+    .slice(0, FILE_SEARCH_TOTAL)
+}
+
+function fileEntryUri(entry) {
+  let uri = entry.uri || entry.n.split('/').map(encodeURIComponent).join('/')
+  if (!/^https?:\/\//i.test(uri) && !uri.startsWith('/')) uri = '/' + uri
+  const prefix = window.HFS?.prefixUrl || ''
+  if (prefix && !uri.startsWith(prefix)) uri = prefix + uri
+  return uri
+}
+
+const MEDIA_EXT = {
+  video: ['mp4','mkv','webm','mov','avi','m4v'],
+  audio: ['mp3','flac','wav','ogg','m4a','aac'],
+  image: ['jpg','jpeg','png','gif','webp','avif','svg'],
+  document: ['txt','pdf','doc','docx','odt','rtf','md','csv','log','epub','xls','xlsx','ppt','pptx'],
+}
+function fileKind(name) {
+  const ext = (name.split('.').pop() || '').toLowerCase()
+  for (const [kind, exts] of Object.entries(MEDIA_EXT)) if (exts.includes(ext)) return kind
+  return 'other'
+}
+
+// ── Playback stop helpers (HFS file-show overlay) ────────────────────────────
+// HFS.fileShow() opens a full-screen dialog overlay (`.dialog-backdrop.file-show`)
+// and STACKS a new dialog on every call without closing the previous one, so an
+// earlier file keeps playing underneath. These helpers close the open overlay(s)
+// (HFS.dialogLib.closeDialog() unmounts the dialog, which removes the
+// <audio>/<video> element and stops playback).
+
+function hfsFileShowOpen() {
+  return !!document.querySelector('.dialog-backdrop.file-show')
+}
+
+async function stopHfsPlayback() {
+  const dl = window.HFS?.dialogLib
+  // Primary path: HFS's own closeDialog() removes the top dialog (which unmounts
+  // the media element). HFS may stack helper dialogs (e.g. its "click here to
+  // play" prompt) above the show, so close repeatedly until no show remains.
+  if (dl?.closeDialog) {
+    let stopped = false
+    for (let i = 0; i < 12 && hfsFileShowOpen(); i++) {
+      dl.closeDialog()
+      stopped = true
+      await new Promise(r => setTimeout(r, 120)) // let HFS settle dialogs/history
+    }
+    updateStopPlayBtn()
+    return stopped
+  }
+  // Fallback: HFS closes its file-show when ESC is pressed twice while it is
+  // focused, so mimic that. Works even if dialogLib hasn't been exposed yet.
+  if (hfsFileShowOpen()) {
+    for (let i = 0; i < 3 && hfsFileShowOpen(); i++) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await new Promise(r => setTimeout(r, 80))
+    }
+  }
+  updateStopPlayBtn()
+  return false
+}
+
+// Expose for the inline title-bar button and for other scripts/tests.
+window.stopHfsPlayback = stopHfsPlayback
+
+function updateStopPlayBtn() {
+  const b = $('ai-stopplay-btn')
+  if (!b) return
+  b.style.display = hfsFileShowOpen() ? '' : 'none'
+}
+
+// Keep the Stop button in sync with HFS's own overlay (user may also close it
+// with ESC/clicks, which the chat can't know about otherwise). Also watches for
+// the overlay closing or the media ending, so the cue can auto-advance.
+function watchFileShow() {
+  updateStopPlayBtn()
+  let wasOpen = hfsFileShowOpen()
+  let timer = 0
+  const obs = new MutationObserver(() => {
+    clearTimeout(timer)
+    timer = setTimeout(onTick, 60) // debounce the frequent DOM churn
+  })
+  function onTick() {
+    const open = hfsFileShowOpen()
+    updateStopPlayBtn()
+    if (open) {
+      wireCueMediaEnded()
+    } else if (wasOpen) {
+      // The viewer went away (media ended and HFS closed it, or the user
+      // closed it) — treat the current item as finished.
+      onCueItemFinished()
+    }
+    wasOpen = open
+  }
+  obs.observe(document.body, { childList: true, subtree: true })
+}
+
+// Opens a file via HFS's own viewer. Returns true when it played/showed inside
+// HFS (so the cue can auto-advance on close/end) and false when it fell back
+// to opening in a new tab (no end detection possible there).
+async function openOrPlayEntry(entry) {
+  const uri  = fileEntryUri(entry)
+  const kind = fileKind(entry.n)
+  try {
+    if (window.HFS?.DirEntry && window.HFS?.fileShow) {
+      const de = new HFS.DirEntry(entry.n, entry)
+      if (de.uri !== uri) {
+        try { de.uri = uri } catch (_) {}
+        if (de.uri !== uri)
+          throw new Error(`DirEntry.uri is read-only — using plain link instead`)
+      }
+      if (!HFS.isShowSupported || HFS.isShowSupported(de)) {
+        // Auto-stop whatever HFS is currently showing before stacking a new
+        // file-show on top of it (prevents overlapping/lingering playback).
+        await stopHfsPlayback()
+        const ok = HFS.fileShow(de, { startPlaying: true })
+        if (ok !== false) { updateStopPlayBtn(); return true }
+      }
+    }
+  } catch (err) {
+    console.warn('[hfs-ai] fileShow failed, falling back to plain link', err)
+  }
+  window.open(uri, '_blank')
+  return false
+}
+
+// ── Cue (auto-play queue) ─────────────────────────────────────────────────
+// A simple "next up" playlist for files played through HFS's own viewer.
+// Clicking a result plays it now, "+" adds it to the queue, Stop clears the
+// queue, and closing (or finishing) the current media auto-plays the next one.
+
+function cueAdd(entry) {
+  // Dedupe by file name/path: search results often lack a `uri` property
+  // (it's derived later), so comparing uri would treat every item as a
+  // duplicate of the first and cap the cue at one entry.
+  if (playCue.some(c => c.n === entry.n)) return
+  playCue.push(entry)
+  cueRenderAll()
+}
+
+function cueClear() {
+  playCue = []
+  cueNow = null
+  cueMediaActive = false
+  cueRenderAll()
+}
+
+function cueSuppressFor(ms) {
+  cueSuppress = true
+  clearTimeout(cueSuppressT)
+  cueSuppressT = setTimeout(() => { cueSuppress = false }, ms)
+}
+
+// Play an entry immediately. If it is media shown inside the HFS viewer, mark
+// it as the cued "now playing" item so finishing it advances the queue.
+async function playEntryNow(entry) {
+  cueSuppressFor(1200)   // ignore the transient viewer close while switching
+  const kind = fileKind(entry.n)
+  const isMedia = kind === 'audio' || kind === 'video'
+  const ok = await openOrPlayEntry(entry)
+  if (ok && isMedia) {
+    cueNow = entry
+    cueMediaActive = true
+  } else {
+    cueNow = null
+    cueMediaActive = false
+  }
+  cueRenderAll()
+  return ok
+}
+
+// Called when the current viewer closes or its media ends (and it wasn't our
+// own Stop / programmatic switch, which cueSuppress covers).
+function onCueItemFinished() {
+  if (cueSuppress) return
+  if (!cueMediaActive) return   // nothing tracked (image/doc or external tab)
+  playNextCued()
+}
+
+// Play the next queued item, skipping any that can't open in HFS's viewer.
+async function playNextCued() {
+  while (playCue.length) {
+    const next = playCue.shift()
+    cueRenderAll()
+    const ok = await playEntryNow(next)
+    if (ok) return true
+  }
+  cueNow = null
+  cueMediaActive = false
+  cueRenderAll()
+  return false
+}
+
+// Stop playback and clear the cue (the interface Stop button).
+function cueStopAll() {
+  cueSuppressFor(1200)
+  cueClear()
+  stopHfsPlayback()
+}
+
+// Attach a one-shot 'ended' listener to HFS's media element so a track that
+// finishes advances the cue even if HFS leaves its dialog open afterwards.
+function wireCueMediaEnded() {
+  const box = document.querySelector('.dialog-backdrop.file-show')
+  if (!box) return
+  const media = box.querySelector('audio, video')
+  if (!media || media._cueWired) return
+  media._cueWired = true
+  media.addEventListener('ended', onCueItemFinished, { once: true })
+}
+
+// Show the cue button only once items are queued, and render the cue panel
+// when it is open.
+function cueRenderAll() {
+  const cueBtn = $('ai-cue-btn')
+  if (cueBtn) cueBtn.style.display = playCue.length ? '' : 'none'
+  const badge = $('ai-cue-count')
+  if (badge) {
+    badge.textContent = String(playCue.length)
+    badge.classList.toggle('on', playCue.length > 0)
+  }
+  if (!cuePanelOpen) return
+  const hdr = $('ai-cue-hdr')
+  if (hdr) hdr.textContent = playCue.length ? `Cue (${playCue.length})` : 'Cue'
+
+  const nowEl = $('ai-cue-now')
+  if (nowEl) {
+    if (cueNow) {
+      nowEl.style.display = ''
+      nowEl.innerHTML = 'Now: <b>' + escHtml(cueNow.n.split('/').pop()) + '</b>'
+    } else {
+      nowEl.style.display = 'none'
+    }
+  }
+
+  const listEl = $('ai-cue-list')
+  if (listEl) {
+    listEl.innerHTML = ''
+    if (!playCue.length) {
+      const empty = document.createElement('div')
+      empty.className = 'ai-cue-empty'
+      empty.textContent = 'Nothing queued.'
+      listEl.appendChild(empty)
+    } else {
+      playCue.forEach((entry, i) => {
+        const item = document.createElement('div')
+        item.className = 'ai-cue-item'
+        const nm = document.createElement('span')
+        nm.className = 'ai-cue-item-name'
+        nm.textContent = entry.n.split('/').pop()
+        nm.title = entry.n
+        nm.onclick = () => { playCue.splice(i, 1); playEntryNow(entry) }
+        item.appendChild(nm)
+        const rm = document.createElement('button')
+        rm.type = 'button'
+        rm.className = 'ai-cue-item-rm'
+        rm.textContent = '✕'
+        rm.title = 'Remove from cue'
+        rm.onclick = () => { playCue.splice(i, 1); cueRenderAll() }
+        item.appendChild(rm)
+        listEl.appendChild(item)
+      })
+    }
+  }
+
+  const clearBtn = $('ai-cue-clear-btn')
+  if (clearBtn) clearBtn.style.display = playCue.length ? '' : 'none'
+}
+
+function toggleCuePanel() {
+  cuePanelOpen = !cuePanelOpen
+  const p = $('ai-cue-panel')
+  if (!p) return
+  p.classList.toggle('open', cuePanelOpen)
+  if (cuePanelOpen) cueRenderAll()
+}
+
+// ── Web search results (clickable list) ────────────────────────────────────
+// Renders DuckDuckGo results inside the chat as a clickable list. Searches are
+// list-only — no AI reply is generated underneath the results.
+function webDomain(u) {
+  try { return new URL(u).hostname.replace(/^www\./i, '') } catch (_) { return u }
+}
+
+function renderWebResults(bubble, results, query) {
+  bubble.innerHTML = ''
+  bubble.style.whiteSpace = 'normal'
+
+  const wrap = document.createElement('div')
+  wrap.className = 'ai-web-results'
+  const hdr = document.createElement('div')
+  hdr.className = 'ai-web-hdr'
+  hdr.textContent = `Search results (${results.length})`
+  wrap.appendChild(hdr)
+
+  results.forEach(r => {
+    const url = (r && typeof r.url === 'string' && r.url) ? r.url : '#'
+    const row = document.createElement('div')
+    row.className = 'ai-web-row'
+    row.title = url
+
+    const title = document.createElement('div')
+    title.className = 'ai-web-title'
+    title.textContent = (r && r.title) || url
+    row.appendChild(title)
+
+    // Source/domain line — judged at a glance, no extra fetch required.
+    const source = document.createElement('div')
+    source.className = 'ai-web-source'
+    source.textContent = url.startsWith('http') ? webDomain(url) : url
+    row.appendChild(source)
+
+    if (r && r.snippet) {
+      const sn = document.createElement('div')
+      sn.className = 'ai-web-snippet'
+      sn.textContent = r.snippet
+      row.appendChild(sn)
+    }
+
+    // Full URL as a subtle second line.
+    const urlLine = document.createElement('div')
+    urlLine.className = 'ai-web-url'
+    urlLine.textContent = url
+    row.appendChild(urlLine)
+
+    // textContent + plain links: untrusted titles/snippets can't inject markup.
+    row.onclick = () => { window.open(url, '_blank', 'noopener,noreferrer') }
+    wrap.appendChild(row)
+  })
+  bubble.appendChild(wrap)
+
+  // Always offer to open the full DuckDuckGo results page for the query.
+  if (query) {
+    const more = document.createElement('a')
+    more.className = 'ai-web-more'
+    more.href = 'https://duckduckgo.com/?q=' + encodeURIComponent(query)
+    more.target = '_blank'
+    more.rel = 'noopener,noreferrer'
+    more.textContent = 'Open results on DuckDuckGo →'
+    bubble.appendChild(more)
+  }
+}
+
+function renderFileActionResult(container, results, autoOpen = true) {
+  container.innerHTML = ''
+  container.style.whiteSpace = 'normal'
+  if (!results.length) {
+    container.textContent = 'No matching files found on the server.'
+    return
+  }
+
+  const header = document.createElement('div')
+  header.className = 'ai-file-header'
+  container.appendChild(header)
+
+  const list = document.createElement('div')
+  list.className = 'ai-file-results'
+  container.appendChild(list)
+
+  function setActive(entry) {
+    if (!autoOpen) {
+      header.innerHTML = `Found <b>${results.length}</b> matching file${results.length === 1 ? '' : 's'}`
+      return
+    }
+    const name = entry.n.split('/').pop()
+    const kind = fileKind(entry.n)
+    const verb = (kind === 'audio' || kind === 'video') ? 'Playing' : 'Opened'
+    const size = entry.s != null ? ` (${(entry.s / 1024 / 1024).toFixed(1)} MB)` : ''
+    header.innerHTML = `${verb}: <b>${escHtml(name)}</b>${size}`
+    list.querySelectorAll('.ai-file-result').forEach(row =>
+      row.classList.toggle('active', row.dataset.n === entry.n))
+  }
+
+  function addRow(entry) {
+    const row = document.createElement('div')
+    row.className  = 'ai-file-result'
+    row.dataset.n   = entry.n
+
+    // File name on top; kind · size and the full path are shown right inside
+    // the row (they wrap within the box), so no hover is needed on any device.
+    const nameEl = document.createElement('div')
+    nameEl.className = 'ai-file-result-name'
+    nameEl.textContent = entry.n.split('/').pop()
+    row.appendChild(nameEl)
+
+    const kind = fileKind(entry.n)
+    const metaEl = document.createElement('div')
+    metaEl.className = 'ai-file-result-meta'
+    metaEl.textContent = entry.s != null ? `${kind} · ${formatBytes(entry.s)}` : kind
+    row.appendChild(metaEl)
+
+    const pathEl = document.createElement('div')
+    pathEl.className = 'ai-file-result-path'
+    pathEl.textContent = entry.n
+    row.appendChild(pathEl)
+
+    // A quick click plays the file now. Long-pressing a media row adds it to
+    // the cue instead (and suppresses the click that would otherwise play it).
+    let didHold = false
+    if (kind === 'audio' || kind === 'video') {
+      row.classList.add('ai-cueable')
+      let holdTimer = null, sx = 0, sy = 0
+      const cancelHold = () => { clearTimeout(holdTimer); holdTimer = null }
+      row.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return
+        cancelHold(); didHold = false
+        sx = e.clientX; sy = e.clientY
+        holdTimer = setTimeout(() => {
+          holdTimer = null
+          didHold = true
+          cueAdd(entry)
+          row.classList.add('cue-flash')
+          setTimeout(() => row.classList.remove('cue-flash'), 500)
+        }, 600)
+      })
+      row.addEventListener('pointermove', e => {
+        if (holdTimer && (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8)) cancelHold()
+      })
+      row.addEventListener('pointerup', cancelHold)
+      row.addEventListener('pointercancel', cancelHold)
+      row.addEventListener('pointerleave', cancelHold)
+    }
+    row.addEventListener('click', () => {
+      if (didHold) { didHold = false; return }
+      playEntryNow(entry)
+      setActive(entry)
+    })
+    // Suppress the native context menu (desktop right-click and some Android
+    // long-presses) so it can't fight the long-press-to-cue gesture.
+    row.addEventListener('contextmenu', e => e.preventDefault())
+    list.appendChild(row)
+  }
+
+  results.forEach(addRow)
+  setActive(results[0])
+}
+
+
+// ── Persona ──────────────────────────────────────────────────────────────
 function updatePersonaDescs() {
   const trunc = s => {
     if (!s) return ''
@@ -1230,7 +2544,7 @@ function savePromptEditor() {
   if (!editingPersona) return
   const val = $('ai-prompt-editor-text').value
   PERSONA_PROMPTS[editingPersona] = val
-  if (editingPersona === 'prompt1') SERVER_PROMPT1_PROMPT = val; // keep in sync if edited
+  if (editingPersona === 'prompt1') SERVER_PROMPT1_PROMPT = val;
   LS.setItem(editingPersona === 'prompt1' ? 'ai_prompt_prompt1' : 'ai_prompt_prompt2', val)
   if (personaMode === editingPersona && history.length && history[0].role === 'system') history[0].content = val
   updatePersonaDescs(); closePromptEditor()
@@ -1245,7 +2559,7 @@ function resetPromptEditor() {
   updatePersonaDescs()
 }
 
-// ── Theme ─────────────────────────────────────────────────────────────────────
+// ── Theme ─────────────────────────────────────────────────────────────────
 function setTheme(t) {
   chatTheme = t; LS.setItem('ai_theme', t)
   document.querySelectorAll('[data-theme]').forEach(el => el.classList.toggle('sel', el.dataset.theme === t))
@@ -1254,10 +2568,12 @@ function setTheme(t) {
 }
 function applyTheme() {
   const root = $('hfs-ai-root')
-  if (root) root.setAttribute('data-ai-theme', chatTheme === 'navy' ? 'navy' : 'hfs')
+  if (!root) return
+  const t = AI_THEMES.includes(chatTheme) ? chatTheme : 'hfs'
+  root.setAttribute('data-ai-theme', t)
 }
 
-// ── Speak ─────────────────────────────────────────────────────────────────────
+// ── Speak ─────────────────────────────────────────────────────────────────
 function setSpeakMode(m, userAction = false) {
   speakMode = m; LS.setItem('ai_speak', m)
   if (m === 'off' && userAction) LS.setItem('ai_mic_speak_set', '1')
@@ -1267,14 +2583,14 @@ function setSpeakMode(m, userAction = false) {
   $('ai-settings-dd').classList.remove('open')
 }
 
-// ── Think mode ────────────────────────────────────────────────────────────────
+// ── Think mode ───────────────────────────────────────────────────────────
 function setThinkMode(m) {
   thinkMode = m; LS.setItem('ai_think', m)
   document.querySelectorAll('[data-think]').forEach(el => el.classList.toggle('sel', el.dataset.think === m))
   $('ai-settings-dd').classList.remove('open')
 }
 
-// ── Settings sliders ──────────────────────────────────────────────────────────
+// ── Settings sliders ─────────────────────────────────────────────────────
 function initSettingsSliders() {
   const npi = $('ai-np-input'); if (!npi) return
   npi.value    = numPredict
@@ -1292,36 +2608,37 @@ function initSettingsSliders() {
   }
 }
 
-// ── Admin locks ───────────────────────────────────────────────────────────────
+// ── Admin locks ──────────────────────────────────────────────────────────
 function applyAdminLocks() {
+  // Persona/Speak/Think/Values only matter while a model is reachable, so they
+  // are hidden when Ollama is offline; admin locks can additionally remove some
+  // of them. Theme and the Defaults reset are always shown, keeping appearance
+  // configurable even on AI-less servers.
+  const on = aiOnline
   const show = (id, visible) => { const el = $(id); if (el) el.style.display = visible ? '' : 'none' }
-  show('ai-persona-section', !SRV.disablePersonaSwitch)
-  show('ai-think-section',   !SRV.disableThink)
-  show('ai-values-section',  !SRV.disableAiValues)
-  // Hide mic button and hint when Whisper is disabled by admin
-  if (SRV.disableWhisper) {
-    show('ai-mic-icon', false)
-    show('ai-mic-hint', false)
-  }
-  // Model trigger: hide caret + cursor if locked
+  show('ai-persona-section', on && !SRV.disablePersonaSwitch)
+  show('ai-speak-section',   on)
+  show('ai-think-section',   on && !SRV.disableThink)
+  show('ai-values-section',  on && !SRV.disableAiValues)
+  applyWhisperUI()
   if (SRV.lockModel) {
     const t = $('ai-model-trigger'); if (t) { t.style.cursor = 'default'; t.title = '' }
     const c = document.querySelector('.ai-model-caret'); if (c) c.style.display = 'none'
   }
 }
 
-// ── Init history with persona system prompt ───────────────────────────────────
+// ── Init history with persona system prompt ────────────────────────────
 function initHistory() {
   const prompt = PERSONA_PROMPTS[personaMode] || ''
   history = [{ role: 'system', content: prompt }]
 }
 
-// ── Chat controls ─────────────────────────────────────────────────────────────
+// ── Chat controls ────────────────────────────────────────────────────────
 window.aiResetDefaults = async function () {
   $('ai-settings-dd').classList.remove('open')
   const ok = await askConfirm('Reset to defaults?', 'This will reset persona, speak, temperature, and response length to their default values.', 'Reset')
   if (!ok) return
-  ;['ai_persona','ai_speak','ai_think','ai_numpredict','ai_temp','ai_mic_speak_set','ai_prompt_prompt1','ai_prompt_prompt2']
+  ;['ai_persona','ai_speak','ai_think','ai_numpredict','ai_temp','ai_mic_speak_set','ai_prompt_prompt1','ai_prompt_prompt2','ai_ground']
     .forEach(k => LS.removeItem(k))
   PERSONA_PROMPTS.prompt1 = SERVER_PROMPT1_PROMPT
   PERSONA_PROMPTS.prompt2    = SERVER_PROMPT2_PROMPT
@@ -1331,16 +2648,8 @@ window.aiResetDefaults = async function () {
   thinkMode   = SRV.think       ?? 'off'
   numPredict  = SRV.numPredict  ?? -1
   temperature = SRV.temperature ?? 1.0
+  groundResults = true; applyGroundUI()
   setPersona(personaMode); setSpeakMode(speakMode); setThinkMode(thinkMode); initSettingsSliders()
-}
-
-window.aiClearChat = async function () {
-  const ok = await askConfirm('Clear conversation?', 'This will clear the current chat.', 'Clear')
-  if (!ok) return
-  history = []; currentChatId = null; attachments = []; renderAttBar()
-  $('hfs-ai-msgs').querySelectorAll('.ai-msg-group').forEach(n => n.remove())
-  $('hfs-ai-empty').style.display = ''
-  initHistory()
 }
 
 window.aiDownloadConvo = function () {
@@ -1350,7 +2659,7 @@ window.aiDownloadConvo = function () {
   mobileDownload(lines.join('\n\n---\n\n'), `${ollamaModel}-${Date.now()}.txt`, 'text/plain')
 }
 
-// ── Drag: floating button ─────────────────────────────────────────────────────
+// ── Drag: floating button with long-press support ──────────────────────────
 function initDrag() {
   const btn = $('hfs-ai-btn')
   const sx  = LS.getItem('ai_btn_x'), sy = LS.getItem('ai_btn_y')
@@ -1358,11 +2667,29 @@ function initDrag() {
     btn.style.right = btn.style.bottom = 'auto'
     btn.style.left  = sx + 'px'; btn.style.top = sy + 'px'
   }
+  
+  let longPressTimer = null
+  let isLongPress = false
+  
   btn.addEventListener('pointerdown', e => {
     if (e.button !== 0) return
+    
+    // Start long press timer
+    isLongPress = false
+    longPressTimer = setTimeout(() => {
+      isLongPress = true
+      // Reset positions on long press
+      resetPositions(e)
+      if (navigator.vibrate) navigator.vibrate(30)
+    }, 600)
+    
     const rect = btn.getBoundingClientRect()
     dragOffX = e.clientX - rect.left; dragOffY = e.clientY - rect.top; isDragging = false
+    
     function onMove(e) {
+      // Cancel long press on move
+      clearTimeout(longPressTimer)
+      
       const dx = Math.abs(e.clientX - (rect.left + dragOffX)), dy = Math.abs(e.clientY - (rect.top + dragOffY))
       if (!isDragging && (dx > 4 || dy > 4)) isDragging = true
       if (!isDragging) return
@@ -1371,7 +2698,9 @@ function initDrag() {
       btn.style.right = btn.style.bottom = 'auto'
       btn.style.left  = x + 'px'; btn.style.top = y + 'px'
     }
+    
     function onUp() {
+      clearTimeout(longPressTimer)
       document.removeEventListener('pointermove', onMove)
       document.removeEventListener('pointerup',   onUp)
       if (isDragging) {
@@ -1383,78 +2712,180 @@ function initDrag() {
     document.addEventListener('pointermove', onMove)
     document.addEventListener('pointerup',   onUp)
   })
+
+  // Right-click resets position
+  btn.addEventListener('contextmenu', e => {
+    e.preventDefault()
+    resetPositions(e)
+    if (navigator.vibrate) navigator.vibrate(30)
+  })
+}
+// ── Reset positions ──────────────────────────────────────────────────────────
+function resetPositions(e) {
+  if (e) e.preventDefault()
+  // Clear all position/size storage
+  ;['ai_btn_x','ai_btn_y','ai_win_x','ai_win_y','ai_win_width','ai_win_height'].forEach(k => LS.removeItem(k))
+  
+  const btn = $('hfs-ai-btn')
+  const win = $('hfs-ai-window')
+  
+  // Reset button position
+  btn.style.left = btn.style.top = btn.style.right = btn.style.bottom = ''
+  
+  // Reset window position and size
+  if (win) {
+    win.style.left = win.style.top = win.style.right = win.style.bottom = ''
+    win.style.width = ''
+    win.style.height = ''
+    // If maximized, restore to normal
+    if (isMaximized) {
+      isMaximized = false
+      win.classList.remove('maximized')
+      const maxBtn = $('ai-maximize-btn')
+      if (maxBtn) {
+        maxBtn.innerHTML = `<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>`
+        maxBtn.title = 'Maximize'
+      }
+    }
+  }
+  
+  // Show a brief feedback
+  const btnEl = $('hfs-ai-btn')
+  if (btnEl) {
+    btnEl.style.transform = 'scale(0.9)'
+    setTimeout(() => { btnEl.style.transform = '' }, 300)
+  }
 }
 
-// ── Drag: panel header ────────────────────────────────────────────────────────
-function initPanelDrag() {
-  const panel  = $('hfs-ai-panel')
-  const handle = $('hfs-ai-header')
-  const sx = LS.getItem('ai_panel_x'), sy = LS.getItem('ai_panel_y')
-  if (sx !== null && sy !== null) {
-    panel.style.right = panel.style.bottom = 'auto'
-    panel.style.left  = sx + 'px'; panel.style.top = sy + 'px'
-  }
-  handle.style.cursor = 'grab'
-  let pdragOffX = 0, pdragOffY = 0, pdragging = false
-  handle.addEventListener('pointerdown', e => {
+// ── Drag: window titlebar ──────────────────────────────────────────────
+function initWindowDrag() {
+  const win    = $('hfs-ai-window')
+  const titlebar = $('hfs-ai-titlebar')
+  let wdragOffX = 0, wdragOffY = 0, wdragging = false
+  
+  titlebar.addEventListener('pointerdown', e => {
     if (e.button !== 0) return
-    if (e.target.closest('button,input,select,.ai-status-pill,#ai-model-trigger')) return
-    const rect = panel.getBoundingClientRect()
-    pdragOffX  = e.clientX - rect.left; pdragOffY = e.clientY - rect.top; pdragging = false
-    handle.style.cursor = 'grabbing'
+    if (e.target.closest('button,input,select,#ai-model-trigger')) return
+    if (isMaximized) {
+      // Restore from maximize before dragging
+      toggleMaximize(e)
+      // Recalculate after restore
+      const rect = win.getBoundingClientRect()
+      wdragOffX = e.clientX - rect.left
+      wdragOffY = e.clientY - rect.top
+    } else {
+      const rect = win.getBoundingClientRect()
+      wdragOffX = e.clientX - rect.left
+      wdragOffY = e.clientY - rect.top
+    }
+    wdragging = false
+    titlebar.style.cursor = 'grabbing'
+    
     function onMove(e) {
-      const dx = Math.abs(e.clientX - (rect.left + pdragOffX)), dy = Math.abs(e.clientY - (rect.top + pdragOffY))
-      if (!pdragging && (dx > 4 || dy > 4)) pdragging = true
-      if (!pdragging) return
-      let x = Math.max(0, Math.min(window.innerWidth  - panel.offsetWidth,  e.clientX - pdragOffX))
-      let y = Math.max(0, Math.min(window.innerHeight - panel.offsetHeight, e.clientY - pdragOffY))
-      panel.style.right = panel.style.bottom = 'auto'
-      panel.style.left  = x + 'px'; panel.style.top = y + 'px'
+      const dx = Math.abs(e.clientX - (parseInt(win.style.left) + wdragOffX || 0))
+      const dy = Math.abs(e.clientY - (parseInt(win.style.top) + wdragOffY || 0))
+      if (!wdragging && (dx > 4 || dy > 4)) wdragging = true
+      if (!wdragging) return
+      
+      let x = Math.max(0, Math.min(window.innerWidth - win.offsetWidth, e.clientX - wdragOffX))
+      let y = Math.max(0, Math.min(window.innerHeight - win.offsetHeight, e.clientY - wdragOffY))
+      win.style.right = win.style.bottom = 'auto'
+      win.style.left = x + 'px'
+      win.style.top = y + 'px'
     }
     function onUp() {
       document.removeEventListener('pointermove', onMove)
-      document.removeEventListener('pointerup',   onUp)
-      handle.style.cursor = 'grab'
-      if (pdragging) {
-        LS.setItem('ai_panel_x', parseInt(panel.style.left))
-        LS.setItem('ai_panel_y', parseInt(panel.style.top))
+      document.removeEventListener('pointerup', onUp)
+      titlebar.style.cursor = ''
+      if (wdragging) {
+        LS.setItem('ai_win_x', parseInt(win.style.left))
+        LS.setItem('ai_win_y', parseInt(win.style.top))
       }
     }
     document.addEventListener('pointermove', onMove)
-    document.addEventListener('pointerup',   onUp)
+    document.addEventListener('pointerup', onUp)
   })
 }
 
-// ── Reset positions ───────────────────────────────────────────────────────────
-function resetPositions(e) {
-  if (e) e.preventDefault()
-  ;['ai_btn_x','ai_btn_y','ai_panel_x','ai_panel_y'].forEach(k => LS.removeItem(k))
-  const btn   = $('hfs-ai-btn'), panel = $('hfs-ai-panel')
-  btn.style.left   = btn.style.top   = btn.style.right   = btn.style.bottom   = ''
-  panel.style.left = panel.style.top = panel.style.right = panel.style.bottom = ''
+// ── Window resizing ─────────────────────────────────────────────────────
+function initResize() {
+  const win = $('hfs-ai-window')
+  const MIN_W = 320, MIN_H = 400
+
+  // Creates a corner resize grip. `move(dx, dy, startRect)` receives the
+  // pointer delta since pointerdown plus the window's starting rect so each
+  // corner can keep the opposite corner anchored.
+  function makeHandle(extraCls, glyph, move) {
+    const handle = document.createElement('div')
+    handle.className = 'ai-resize-handle' + (extraCls ? ' ' + extraCls : '')
+    handle.innerHTML = glyph
+    win.appendChild(handle)
+
+    let resizing = false
+    let startX, startY, startRect
+
+    handle.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return
+      if (isMaximized) return
+      resizing = true
+      startRect = win.getBoundingClientRect()
+      startX = e.clientX
+      startY = e.clientY
+      handle.style.opacity = '0.5'
+
+      function onMove(e) {
+        if (!resizing) return
+        move(e.clientX - startX, e.clientY - startY, startRect)
+      }
+      function onUp() {
+        resizing = false
+        handle.style.opacity = '1'
+        if (!isMaximized) {
+          const rect = win.getBoundingClientRect()
+          LS.setItem('ai_win_width', Math.round(rect.width))
+          LS.setItem('ai_win_height', Math.round(rect.height))
+        }
+        document.removeEventListener('pointermove', onMove)
+        document.removeEventListener('pointerup', onUp)
+      }
+      document.addEventListener('pointermove', onMove)
+      document.addEventListener('pointerup', onUp)
+    })
+  }
+
+  // Bottom-right grip: the top-left corner stays anchored while the window
+  // grows/shrinks toward the bottom-right.
+  makeHandle('br', '◢', (dx, dy, r) => {
+    const newW = Math.max(MIN_W, r.width + dx)
+    const newH = Math.max(MIN_H, r.height + dy)
+    win.style.width  = newW + 'px'
+    win.style.height = newH + 'px'
+  })
+
+  // Top-left grip: the bottom-right corner stays anchored while the window
+  // grows/shrinks toward the top-left, moving the left/top edges too.
+  makeHandle('tl', '◤', (dx, dy, r) => {
+    const right  = r.right
+    const bottom = r.bottom
+    let newW = Math.max(MIN_W, right - (r.left + dx))
+    let newH = Math.max(MIN_H, bottom - (r.top + dy))
+    win.style.right = win.style.bottom = 'auto'
+    win.style.left  = (right - newW) + 'px'
+    win.style.top   = (bottom - newH) + 'px'
+    win.style.width  = newW + 'px'
+    win.style.height = newH + 'px'
+  })
 }
 
-// ── Alt+A visibility toggle ───────────────────────────────────────────────────
+// ── Alt+A visibility toggle ────────────────────────────────────────────
 function toggleUIVisibility() {
   uiVisible = !uiVisible
   const root = $('hfs-ai-root')
   if (!uiVisible) {
-    savedPanelOpen = panelOpen; savedFullscreen = isFullscreen
     root.style.display = 'none'
-    if (panelOpen) { panelOpen = false; $('hfs-ai-panel').classList.remove('open') }
     LS.setItem('ai_ui_hidden', '1')
   } else {
     root.style.display = ''
-    if (savedPanelOpen) {
-      panelOpen = true; $('hfs-ai-panel').classList.add('open')
-      if (savedFullscreen) {
-        isFullscreen = true; $('hfs-ai-panel').classList.add('fullscreen')
-        $('hfs-ai-panel').style.left = $('hfs-ai-panel').style.top =
-          $('hfs-ai-panel').style.right = $('hfs-ai-panel').style.bottom = ''
-        initSettingsSliders()
-      }
-      $('hfs-ai-textarea').focus()
-    }
     LS.removeItem('ai_ui_hidden')
   }
 }
@@ -1469,26 +2900,41 @@ document.addEventListener('keydown', e => {
   if (e.altKey && e.key.toLowerCase() === 'a') { e.preventDefault(); toggleUIVisibility() }
 })
 
-// ── Wire all events ───────────────────────────────────────────────────────────
+// When the chat window is open, keep keyboard input inside the chat
+// interface so it does not bubble up to the HFS server page and trigger
+// its keyboard shortcuts. The chat's own global shortcut (Alt+A) is
+// handled here first so it keeps working while the panel is open.
+document.addEventListener('keydown', e => {
+  if (!panelOpen) return
+  const win = $('hfs-ai-window')
+  // Only intercept keys that originate inside the chat window
+  if (!win || !win.contains(e.target)) return
+  // Preserve the chat's own global shortcuts
+  if (e.altKey && e.key.toLowerCase() === 'a') { e.preventDefault(); toggleUIVisibility(); return }
+  // Stop the key from reaching HFS server page handlers
+  e.stopPropagation()
+})
+
+// ── Wire all events ─────────────────────────────────────────────────────
 function wire() {
-  on('hfs-ai-btn',  'click',       togglePanel)
-  on('hfs-ai-btn',  'contextmenu', resetPositions)
-  on('ai-close-btn','click',       togglePanel)
-  on('ai-history-btn',      'click', toggleHistorySidebar)
-  on('ai-deleteall-btn',    'click', deleteAllChats)
+  on('hfs-ai-btn',        'click', togglePanel)
+  on('ai-close-btn',      'click', closePanel)
+  on('hfs-ai-btn', 'contextmenu', resetPositions)
+  on('ai-maximize-btn',   'click', (e) => toggleMaximize(e))
+  on('ai-history-btn',    'click', toggleHistorySidebar)
+  on('ai-deleteall-btn',  'click', deleteAllChats)
   on('ai-history-close-btn','click', toggleHistorySidebar)
-  on('ai-newchat-btn','click', () => {
-    history = []; currentChatId = null; attachments = []; renderAttBar()
+  on('ai-newchat-btn', 'click', () => {
+    history = []; currentChatId = null; attachments = []; lastSearch = null; renderAttBar()
     $('hfs-ai-msgs').querySelectorAll('.ai-msg-group').forEach(n => n.remove())
     $('hfs-ai-empty').style.display = ''
     if (historyOpen) { historyOpen = false; $('hfs-ai-history-sidebar').classList.remove('open') }
     initHistory()
   })
-  on('ai-expand-btn',   'click', toggleFullscreen)
   on('ai-model-trigger','click', () => { if (!SRV.lockModel) toggleModelPop() })
   on('hfs-ai-send', 'click', handleSendStop)
 
-  // Paperclip: click = attach | right-click / long-press = download chat
+  // Paperclip
   ;(function () {
     const btn = $('ai-attach-btn')
     let holdTimer = null, didHold = false
@@ -1511,30 +2957,37 @@ function wire() {
     btn.addEventListener('pointerleave', cancelHold)
   })()
 
-  // Search: click = DDG | right-click / long-press = toggle AI search
+  // Search — click runs an explicit web search whose results are listed in the
+  // chat; press-and-hold (or right-click) toggles whether the AI reads them.
   ;(function () {
     const btn = $('ai-search-btn')
     let holdTimer = null, didHold = false
-    btn.addEventListener('click', e => { if (didHold) { didHold = false; return } openDDG(e) })
-    btn.addEventListener('contextmenu', e => { e.preventDefault(); toggleSearchMode(e) })
+    const cancelHold = () => { clearTimeout(holdTimer); holdTimer = null }
+    btn.addEventListener('click', () => { if (didHold) { didHold = false; return } sendMessage(true) })
+    btn.addEventListener('contextmenu', e => { e.preventDefault(); window.toggleGrounding() })
     btn.addEventListener('pointerdown', e => {
       if (e.button !== 0) return
       didHold = false
       holdTimer = setTimeout(() => {
-        didHold = true; toggleSearchMode()
+        didHold = true; window.toggleGrounding()
         btn.classList.add('active'); setTimeout(() => btn.classList.remove('active'), 300)
       }, 600)
     })
-    const cancelHold = () => { clearTimeout(holdTimer); holdTimer = null }
     btn.addEventListener('pointerup',    cancelHold)
     btn.addEventListener('pointerleave', cancelHold)
+    applyGroundUI()
   })()
 
   on('ai-file-input', 'change', e => handleFiles(e.target.files))
-  on('ai-settings-btn','click', () => {
-    $('ai-settings-dd').classList.toggle('open')
-    if ($('ai-settings-dd').classList.contains('open')) initSettingsSliders()
-  })
+// Settings button - direct handler
+document.getElementById('ai-settings-btn').addEventListener('click', function(e) {
+  e.stopPropagation();
+  const dd = document.getElementById('ai-settings-dd');
+  dd.classList.toggle('open');
+  if (dd.classList.contains('open')) {
+    initSettingsSliders();
+  }
+});
   on('ai-mute-btn','click', () => {
     window.speechSynthesis.cancel()
     ttsActive = false; ttsQueue = []; ttsBuffer = ''; ttsSpeaking = false
@@ -1544,6 +2997,18 @@ function wire() {
       b.querySelector('#spkon').style.display  = ''
       b.querySelector('#spkoff').style.display = 'none'
     })
+  })
+  on('ai-stopplay-btn', 'click', e => {
+    e.stopPropagation()
+    cueStopAll()
+  })
+  on('ai-cue-clear-btn', 'click', e => {
+    e.stopPropagation()
+    cueClear()
+  })
+  on('ai-cue-btn', 'click', e => {
+    e.stopPropagation()
+    toggleCuePanel()
   })
 
   document.querySelectorAll('[data-persona]').forEach(el => el.addEventListener('click', () => setPersona(el.dataset.persona)))
@@ -1563,32 +3028,81 @@ function wire() {
   ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage() } })
   ta.addEventListener('input',   () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 150) + 'px' })
 
+  // Press-and-hold on one of your own messages loads its text into the input
+  // box so you can tweak it, then press Enter to resend.
+  ;(function () {
+    const list = $('hfs-ai-msgs')
+    if (!list) return
+    let holdTimer = null, holdGroup = null, sx = 0, sy = 0
+    const cancelHold = () => { clearTimeout(holdTimer); holdTimer = null; holdGroup = null }
+    list.addEventListener('pointerdown', e => {
+      const g = e.target.closest('.ai-msg-group.user')
+      if (!g || isStreaming) return
+      if (e.target.closest('button, a, textarea')) return
+      cancelHold()
+      holdGroup = g
+      sx = e.clientX; sy = e.clientY
+      holdTimer = setTimeout(() => {
+        if (!holdGroup) return
+        const group = holdGroup
+        holdGroup = null
+        const text = group._aiText || ''
+        const inp  = $('hfs-ai-textarea')
+        if (!inp || !text) return
+        inp.value = text
+        inp.style.height = 'auto'
+        inp.style.height = Math.min(inp.scrollHeight, 150) + 'px'
+        inp.focus()
+        inp.setSelectionRange(inp.value.length, inp.value.length)
+        group.classList.add('ai-resend-on')
+        setTimeout(() => group.classList.remove('ai-resend-on'), 500)
+      }, 600)
+    })
+    list.addEventListener('pointermove', e => {
+      if (holdGroup && (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8)) cancelHold()
+    })
+    list.addEventListener('pointerup',    cancelHold)
+    list.addEventListener('pointercancel', cancelHold)
+    list.addEventListener('pointerleave', cancelHold)
+  })()
+
   $('hfs-ai-msgs').addEventListener('scroll', () => {
     const b = $('hfs-ai-msgs'); userScrolledUp = (b.scrollHeight - b.scrollTop - b.clientHeight) > 80
+  })
+
+  // Code-block Copy/Download — handled by delegation on the messages container.
+  // DOMPurify strips inline onclick attributes from AI-rendered HTML, so a
+  // delegated listener (attached to the container, not to generated markup) is
+  // the only wiring that survives sanitization.
+  $('hfs-ai-msgs').addEventListener('click', e => {
+    const btn = e.target.closest('.ai-copy-btn')
+    if (!btn) return
+    if (btn.dataset.aiCodeAction === 'copy') aiCopyCode(btn)
+    else if (btn.dataset.aiCodeAction === 'download') aiDownloadCode(btn)
   })
 
   // Close popovers on outside click
   document.addEventListener('click', e => {
     if (!e.target.closest('#hfs-ai-model-pop')        && !e.target.closest('#ai-model-trigger'))
       $('hfs-ai-model-pop').classList.remove('open')
-    if (!e.target.closest('#ai-settings-wrap'))
+    if (!e.target.closest('#ai-settings-dd'))
       $('ai-settings-dd').classList.remove('open')
     if (!e.target.closest('.ai-search-info-wrap'))
       $('ai-srch-balloon').classList.remove('on')
     if (!e.target.closest('#hfs-ai-history-sidebar') && !e.target.closest('#ai-history-btn'))
       if (historyOpen) { historyOpen = false; $('hfs-ai-history-sidebar').classList.remove('open') }
+    if (!e.target.closest('#ai-cue-panel') && !e.target.closest('#ai-cue-btn'))
+      if (cuePanelOpen) { cuePanelOpen = false; $('ai-cue-panel').classList.remove('open') }
   })
 
   setPersona(personaMode); setSpeakMode(speakMode); setThinkMode(thinkMode)
   document.querySelectorAll('[data-theme]').forEach(el => el.classList.toggle('sel', el.dataset.theme === chatTheme))
 }
 
-// ── Boot: fetch server defaults ───────────────────────────────────────────────
+// ── Boot: fetch server defaults ────────────────────────────────────────
 async function fetchDefaults() {
   try {
-    const r = await fetch(AI + '/defaults', { signal: AbortSignal.timeout(4000) })
-    if (!r.ok) throw new Error(`HTTP ${r.status}`)
-    const d = await r.json()
+    const d = await fetchDefaultsJSON()
     SRV = d
 
     if (d.prompt1Prompt !== undefined) {
@@ -1600,30 +3114,20 @@ async function fetchDefaults() {
       PERSONA_PROMPTS.prompt2    = d.prompt2Prompt
     }
 
-    // User localStorage overrides win over server defaults
+    applySearchDefaults(d)
+
     const stdOvr = LS.getItem('ai_prompt_prompt1'), humOvr = LS.getItem('ai_prompt_prompt2')
     if (stdOvr !== null) PERSONA_PROMPTS.prompt1 = stdOvr
     if (humOvr !== null) PERSONA_PROMPTS.prompt2    = humOvr
 
-    // Rebuild search pattern arrays from admin-configured CSV strings
-    const toPatterns = str => buildDefaultSearchPatterns(str)
-    if (d.searchExplicit  !== undefined) SEARCH_EXPLICIT  = toPatterns(d.searchExplicit)
-    if (d.searchRecency   !== undefined) SEARCH_RECENCY   = toPatterns(d.searchRecency)
-    if (d.searchQuestions !== undefined) SEARCH_QUESTIONS = toPatterns(d.searchQuestions)
-    if (d.searchTopics    !== undefined) SEARCH_TOPICS    = toPatterns(d.searchTopics)
+  } catch (_) {}
 
-  } catch (_) {
-    // Server unavailable — continue with built-in defaults
-  }
-
-  // Resolve final values: localStorage > server default > hardcoded default
   if (personaMode === null) personaMode = SRV.persona ?? 'prompt1'
   if (speakMode   === null) speakMode   = SRV.speak        ?? 'off'
   if (thinkMode   === null) thinkMode   = SRV.think        ?? 'off'
   if (numPredict  === null) numPredict  = SRV.numPredict   ?? -1
   if (temperature === null) temperature = SRV.temperature  ?? 1.0
 
-  // Admin hard-locks override user prefs
   if (SRV.disablePersonaSwitch) personaMode = SRV.persona ?? 'prompt1'
   if (SRV.disableThink)         thinkMode   = SRV.think      ?? 'off'
   if (SRV.disableAiValues)      { numPredict = SRV.numPredict ?? -1; temperature = SRV.temperature ?? 1.0 }
@@ -1636,7 +3140,52 @@ async function fetchDefaults() {
   if (chatTheme === null) chatTheme = SRV.theme ?? 'hfs'
 }
 
-// ── Login / logout watcher ────────────────────────────────────────────────────
+// ── Search/file config helpers ────────────────────────────────────────────
+// Shared by fetchDefaults (boot) and refreshSearchConfig (balloon open), so
+// the balloon always shows the admin's current configuration. Empty string
+// values intentionally produce empty trigger sets, letting empty/disabled
+// groups be hidden instead of showing stale defaults.
+function applySearchDefaults(d) {
+  // File commands are fixed built-ins (see FILE_COMMANDS) and are never
+  // overridden from the server; only the type-modifier vocabulary is.
+  if (d.fileTypeModifiers) {
+    const groups = d.fileTypeModifiers.split(',').map(s => s.trim())
+    const newModifiers = {}
+    for (const group of groups) {
+      const parts = group.split('/').map(s => s.trim())
+      if (parts.length >= 2) {
+        const kind = parts[0].toLowerCase()
+        const words = parts.slice(1)
+        newModifiers[kind] = words
+      }
+    }
+    if (Object.keys(newModifiers).length) {
+      FILE_TYPE_MODIFIERS = newModifiers
+      MODIFIER_PATTERNS = buildModifierPatterns()
+    }
+  }
+  const toPatterns = str => buildDefaultSearchPatterns(str)
+  if (d.searchCommands  !== undefined) SEARCH_TOPIC = toPatterns(d.searchCommands)
+  if (d.searchDirectives !== undefined) SEARCH_DIRECTIVE = toPatterns(d.searchDirectives)
+  if (d.fileSearchMaxResults !== undefined && d.fileSearchMaxResults > 0) FILE_SEARCH_TOTAL = Math.max(1, Math.min(d.fileSearchMaxResults, 1000))
+}
+
+async function fetchDefaultsJSON() {
+  const r = await fetch(AI + '/defaults', { signal: AbortSignal.timeout(4000) })
+  if (!r.ok) throw new Error(`HTTP ${r.status}`)
+  return r.json()
+}
+
+// Re-pulls the latest admin search/file config so the balloon reflects
+// server-side changes without a page reload. Fails silently to the
+// last-known configuration (e.g. a transient network blip).
+async function refreshSearchConfig() {
+  try {
+    applySearchDefaults(await fetchDefaultsJSON())
+  } catch (_) {}
+}
+
+// ── Login / logout watcher ─────────────────────────────────────────────
 function watchLoginTransition() {
   function getLabelText() { return document.querySelector('#login-button .label')?.textContent.trim() || null }
   function isLoginLabel(t) { return !t || t.toLowerCase() === 'login' }
@@ -1657,7 +3206,7 @@ function watchLoginTransition() {
   new MutationObserver(onTransition).observe(nav || document.body, { subtree: true, childList: true, characterData: true })
 }
 
-// ── Main init ─────────────────────────────────────────────────────────────────
+// ── Main init ────────────────────────────────────────────────────────────
 async function init() {
   await Promise.all([fetchDefaults(), loadMarked(), loadDOMPurify()])
   if (SRV.requireLogin && !HFS?.state?.username) { watchLoginTransition(); return }
@@ -1668,15 +3217,19 @@ async function init() {
   wire()
   applyAdminLocks()
   initDrag()
-  initPanelDrag()
+  initWindowDrag()
+  initResize()
+  initDragDrop()
   initHistory()
   detectGuest()
   loadChatList()
   checkStatus()
+  checkWhisper()
   watchLoginTransition()
+  watchFileShow()
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init)
 else init()
 
-})()
+})();
