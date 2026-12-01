@@ -50,11 +50,29 @@ const COMMAND_BEHAVIOR = {
   info:   { autoOpen: false, defaultKind: null },
 }
 
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// Common plural forms of a configured type word, so a modifier matches both
+// "video" and "videos" (or "picture"/"pictures") without the admin having to
+// list each form. Matching only; the help chips render "word(s)" instead.
+function pluralForms(word) {
+  const w = String(word || '').toLowerCase().trim()
+  if (!w) return []
+  const forms = [w]
+  const add = form => { if (form && form !== w && !forms.includes(form)) forms.push(form) }
+  if (/(s|x|z|ch|sh)$/.test(w)) add(w + 'es')          // bus -> buses, class -> classes
+  else if (/[^aeiou]y$/.test(w)) add(w.slice(0, -1) + 'ies') // story -> stories
+  else add(w + 's')                                     // video -> videos, photo -> photos
+  return forms
+}
+
 function buildModifierPatterns() {
   const patterns = {}
   for (const [kind, words] of Object.entries(FILE_TYPE_MODIFIERS)) {
-    patterns[kind] = words.map(w => ({ 
-      re: new RegExp('\\b' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i'),
+    patterns[kind] = words.map(w => ({
+      re: new RegExp('\\b(?:' + pluralForms(w).map(escapeRegex).join('|') + ')\\b', 'i'),
       word: w
     }))
   }
@@ -99,6 +117,9 @@ let FILE_SEARCH_TOTAL = 300   // admin max: matches collected & shown in the res
 
 let panelOpen      = false
 let isMaximized    = false
+let winFitSaved    = null    // inline window geometry saved while a keyboard fit is active
+let viewportFitQueued = false
+let stableVvHeight = 0       // visual viewport height while no keyboard is up
 let history        = []
 let attachments    = []
 let isStreaming    = false
@@ -564,6 +585,7 @@ function togglePanel() {
     }
 
     $('hfs-ai-textarea').focus();
+    scheduleViewportFit();
     checkStatus();
     checkWhisper();
   } else {
@@ -606,9 +628,11 @@ function toggleMaximize(e) {
     if (w) win.style.width = w + 'px';
     if (h) win.style.height = h + 'px';
   }
+  scheduleViewportFit()
 }
 
 function closePanel() {
+  restoreWinFit()
   panelOpen = false;
   const win = $('hfs-ai-window');
   win.classList.remove('open', 'maximized');
@@ -628,6 +652,132 @@ function closePanel() {
   const btn = $('ai-maximize-btn');
   btn.innerHTML = `<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/></svg>`;
   btn.title = 'Maximize';
+}
+
+// ── On-screen keyboard / visual viewport fitting ─────────────────────────
+// The maximized layout fills the screen, but the ordinary floating window is
+// anchored above the *layout* viewport's bottom. On mobile browsers where the
+// soft keyboard shrinks only the visual viewport (iOS Safari in particular),
+// that leaves the input field hidden behind the keyboard. While the keyboard
+// is open we lift the window just above it and cap its height to the visible
+// area; the inline geometry the user had is restored when the keyboard closes.
+function restoreWinFit() {
+  const win = $('hfs-ai-window')
+  if (!win || !winFitSaved) return
+  for (const prop of ['left', 'right', 'top', 'bottom', 'width', 'height']) {
+    const saved = winFitSaved[prop]
+    if (saved) win.style.setProperty(prop, saved)
+    else win.style.removeProperty(prop)
+  }
+  winFitSaved = null
+}
+
+function scheduleViewportFit() {
+  if (viewportFitQueued) return
+  viewportFitQueued = true
+  const run = () => {
+    viewportFitQueued = false
+    fitWindowToViewport()
+    positionSearchBalloon()
+  }
+  if (window.requestAnimationFrame) requestAnimationFrame(run)
+  else setTimeout(run, 16)
+}
+
+function aiInputFocused() {
+  const win = $('hfs-ai-window')
+  const el  = document.activeElement
+  if (!win || !el || !win.contains(el)) return false
+  const tag = el.tagName
+  return tag === 'TEXTAREA' || tag === 'INPUT'
+}
+
+function fitWindowToViewport() {
+  const win = $('hfs-ai-window')
+  const vv  = window.visualViewport
+  // Skip a closed/maximized window, browsers without the API, and pinch-zoom
+  // (where the visual viewport is not a plain keyboard overlay).
+  if (!win || !panelOpen || isMaximized || !vv || Math.abs((vv.scale || 1) - 1) > 0.01) {
+    restoreWinFit()
+    return
+  }
+
+  // How much of the layout viewport sits below the visible (visual) area.
+  const hiddenBottom = Math.max(0, window.innerHeight - (vv.offsetTop + vv.height))
+  const hiddenTop    = Math.max(0, vv.offsetTop)
+  const touchDevice = (window.matchMedia && window.matchMedia('(pointer: coarse)').matches)
+    || (navigator.maxTouchPoints || 0) > 0
+  // Only react when one of this window's own text controls raised the
+  // keyboard; a keyboard opened by a field elsewhere on the page must not
+  // move the chat. iOS shrinks only the visual viewport (an odd bottom gap).
+  // Chrome on Android shrinks the layout viewport too, so also trust a touch
+  // device once the visible height drops below the remembered full height.
+  const focused = aiInputFocused()
+  const anyInputFocused = (() => {
+    const el = document.activeElement
+    return !!(el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))
+  })()
+  const keyboardFromViewport = hiddenBottom >= 40 || hiddenTop >= 40
+  const keyboardFromFocus = touchDevice && vv.height < stableVvHeight - 60
+  const keyboardOpen = focused && (keyboardFromViewport || keyboardFromFocus)
+
+  if (!keyboardOpen) {
+    // Remember the full visual height only while nothing is focused, so a
+    // keyboard belonging to another field cannot overwrite the baseline.
+    if (!anyInputFocused && vv.height > 0) stableVvHeight = vv.height
+    restoreWinFit()
+    return
+  }
+
+  // Measure the window in its normal geometry, not a previous fit. offsetHeight
+  // ignores the open/close scale() transform, so the cap is based on the real
+  // layout height even while the open animation is running.
+  restoreWinFit()
+  const baseHeight = win.offsetHeight || 0
+  winFitSaved = {
+    left:   win.style.getPropertyValue('left'),
+    right:  win.style.getPropertyValue('right'),
+    top:    win.style.getPropertyValue('top'),
+    bottom: win.style.getPropertyValue('bottom'),
+    width:  win.style.getPropertyValue('width'),
+    height: win.style.getPropertyValue('height'),
+  }
+
+  const margin = 8
+  const maxHeight = Math.max(80, vv.height - margin * 2)
+  const height = Math.min(baseHeight, maxHeight)
+
+  // Anchor the bottom edge (and so the input field) just above the keyboard,
+  // and keep the window inside the visible area vertically. Horizontal
+  // placement is left alone: the keyboard changes height, not width.
+  win.style.setProperty('top', 'auto')
+  win.style.setProperty('bottom', (hiddenBottom + margin) + 'px')
+  win.style.setProperty('height', height + 'px')
+}
+
+function initViewportFit() {
+  const vv = window.visualViewport
+  if (vv) {
+    stableVvHeight = vv.height
+    vv.addEventListener('resize', scheduleViewportFit)
+    vv.addEventListener('scroll', scheduleViewportFit)
+  }
+  const win = $('hfs-ai-window')
+  if (win) {
+    // Raising the soft keyboard is tied to focusing the message box. Some
+    // browsers report the viewport change a little after the focus event, so
+    // schedule one retry as well.
+    win.addEventListener('focusin', () => {
+      scheduleViewportFit()
+      setTimeout(scheduleViewportFit, 300)
+    })
+    win.addEventListener('focusout', () => {
+      scheduleViewportFit()
+      setTimeout(scheduleViewportFit, 300)
+    })
+  }
+  window.addEventListener('resize', scheduleViewportFit)
+  window.addEventListener('orientationchange', scheduleViewportFit)
 }
 
 // ── Confirm dialog ──────────────────────────────────────────────────────
@@ -1717,6 +1867,48 @@ window.toggleSearchBalloon = async function () {
   await refreshSearchConfig()
   buildSearchBalloon()
   b.classList.add('on')
+  positionSearchBalloon()
+  requestAnimationFrame(positionSearchBalloon)
+  setTimeout(positionSearchBalloon, 250) // settle after the window open animation
+}
+
+// Keep the auto-search help inside the chat window. Its fixed 300px width and
+// upward popup can overflow a small, non-maximized window (the window clips
+// with overflow:hidden), so shrink it to the window width and cap its height
+// to the space above the input, scrolling inside when the content is taller.
+function positionSearchBalloon() {
+  const b = $('ai-srch-balloon')
+  const win = $('hfs-ai-window')
+  const trigger = $('ai-srch-trigger')
+  if (!b || !win || !trigger || !b.classList.contains('on')) return
+
+  const winRect = win.getBoundingClientRect()
+  const trgRect = trigger.getBoundingClientRect()
+  const wrapEl = trigger.parentElement
+  if (!wrapEl) return
+  const wrapRect = wrapEl.getBoundingClientRect()
+
+  const inset = 8
+  const width = Math.min(300, Math.max(160, winRect.width - inset * 2))
+  b.style.width = width + 'px'
+
+  // Keep the popup within the window's horizontal bounds (rather than centred
+  // on the trigger, which can sit near the right edge on a one-line hint).
+  const minLeft = winRect.left + inset
+  const maxLeft = Math.max(minLeft, winRect.right - inset - width)
+  const center = trgRect.left + trgRect.width / 2
+  const left = Math.min(Math.max(center - width / 2, minLeft), maxLeft)
+  b.style.left = (left - wrapRect.left) + 'px'
+  b.style.transform = 'none'
+
+  // Never let the popup grow above the window's title bar; scroll inside
+  // instead, so the window controls stay reachable.
+  const bar = $('hfs-ai-titlebar')
+  const topLimit = (bar ? bar.getBoundingClientRect().bottom : winRect.top) + 4
+  const availH = Math.max(90, trgRect.top - topLimit - inset)
+  b.style.maxHeight = availH + 'px'
+  b.style.overflowY = 'auto'
+  b.style.overscrollBehavior = 'contain'
 }
 // One-line meaning for each built-in file command, shown in the auto-search
 // help balloon. Custom commands added via the admin config fall back to a
@@ -1735,11 +1927,12 @@ const FILE_COMMAND_DESC = {
 
 // Every type-modifier word from the current admin config (movie, song,
 // picture, pdf, …), so users can see all the ways to narrow a file command to
-// a specific kind — not just a sample.
+// a specific kind — not just a sample. The "(s)" suffix signals that plural
+// forms are accepted too, without printing a second chip for every word.
 function buildTypeWordChips() {
   const chips = []
   for (const words of Object.values(FILE_TYPE_MODIFIERS)) {
-    for (const w of words) chips.push(`<span class="ai-kw">${escHtml(w)}</span>`)
+    for (const w of words) chips.push(`<span class="ai-kw">${escHtml(w)}(s)</span>`)
   }
   return chips.join(' ')
 }
@@ -1852,9 +2045,9 @@ function matchFileCommand(text) {
         kind = COMMAND_BEHAVIOR[cmd].defaultKind
       }
       let searchQuery = rest
-      const allModifiers = Object.values(FILE_TYPE_MODIFIERS).flat()
-      for (const mod of allModifiers) {
-        searchQuery = searchQuery.replace(new RegExp('\\b' + mod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'gi'), '')
+      for (const mod of Object.values(FILE_TYPE_MODIFIERS).flat()) {
+        const forms = pluralForms(mod).map(escapeRegex).join('|')
+        searchQuery = searchQuery.replace(new RegExp('\\b(?:' + forms + ')\\b', 'gi'), '')
       }
       searchQuery = searchQuery.replace(/\s+/g, ' ').trim()
       if (!searchQuery && rest) {
@@ -2100,6 +2293,68 @@ function fileKind(name) {
   return 'other'
 }
 
+// ── Show auto-play memory (shared with the automatic-tiles plugin) ───────────
+// HFS keeps the Show auto-play switch in its own component state and reports it
+// to nobody, so a plugin cannot simply read it. This mirrors the automatic-tiles
+// plugin exactly: watch the switch in the DOM (its aria-pressed attribute mirrors
+// the state), remember a deliberate toggle in sessionStorage, and use that value
+// when opening the viewer. The storage key is deliberately the SAME as the one
+// automatic-tiles uses, so when both plugins are installed they agree and neither
+// one fights the other. All of this is best-effort: if HFS ever changes the
+// markup we quietly stop remembering and the default below still applies.
+const AUTOPLAY_KEY = 'automatic-tiles/autoplay' // remembered for this browser session only
+const AUTOPLAY_SELECTOR = '.file-show .bar .controls > div > button'
+
+function readAutoPlay() {
+  try {
+    const stored = sessionStorage.getItem(AUTOPLAY_KEY)
+    return stored === null ? false : stored === '1' // off until you ask for it
+  } catch (_) {
+    return false // storage unavailable (e.g. private mode): keep the default
+  }
+}
+
+function storeAutoPlay(on) {
+  try { sessionStorage.setItem(AUTOPLAY_KEY, on ? '1' : '0') } catch (_) {}
+}
+
+// The auto-play switch is the first button of that group; the optional seconds
+// button is second.
+function autoPlayButton(node) {
+  try {
+    const button = node?.closest?.('button')
+    if (!button?.matches(AUTOPLAY_SELECTOR)) return
+    return button.parentElement?.querySelector('button') === button ? button : undefined
+  } catch (_) {
+    return undefined // unexpected markup: stay quiet
+  }
+}
+
+// Read the new value only once HFS has re-rendered the switch.
+function rememberAutoPlay(button) {
+  setTimeout(() => {
+    try { storeAutoPlay(button.getAttribute('aria-pressed') === 'true') } catch (_) {}
+  }, 0)
+}
+
+// Only a deliberate toggle is recorded, so merely opening a Show (which may well
+// start with auto-play off) never overwrites the remembered choice.
+function watchAutoPlayToggle() {
+  const listen = (ev, fn) => {
+    if (window.HFS?.domOn) HFS.domOn(ev, fn)
+    else document.addEventListener(ev, fn, true)
+  }
+  listen('click', ev => {
+    const button = autoPlayButton(ev.target)
+    if (button) rememberAutoPlay(button)
+  })
+  listen('keydown', ev => {
+    if (String(ev.key).toLowerCase() !== 'a' || ev.ctrlKey || ev.metaKey || ev.altKey) return
+    const button = document.querySelector(AUTOPLAY_SELECTOR) // only there while a Show is open
+    if (button) rememberAutoPlay(button)
+  })
+}
+
 // ── Playback stop helpers (HFS file-show overlay) ────────────────────────────
 // HFS.fileShow() opens a full-screen dialog overlay (`.dialog-backdrop.file-show`)
 // and STACKS a new dialog on every call without closing the previous one, so an
@@ -2191,7 +2446,9 @@ async function openOrPlayEntry(entry) {
         // Auto-stop whatever HFS is currently showing before stacking a new
         // file-show on top of it (prevents overlapping/lingering playback).
         await stopHfsPlayback()
-        const ok = HFS.fileShow(de, { startPlaying: true })
+        // Use the same remembered Show auto-play choice that automatic-tiles
+        // applies: off until the user turns it on in HFS's viewer.
+        const ok = HFS.fileShow(de, { startPlaying: readAutoPlay() })
         if (ok !== false) { updateStopPlayBtn(); return true }
       }
     }
@@ -2734,6 +2991,7 @@ function resetPositions(e) {
   
   // Reset window position and size
   if (win) {
+    restoreWinFit()
     win.style.left = win.style.top = win.style.right = win.style.bottom = ''
     win.style.width = ''
     win.style.height = ''
@@ -2748,6 +3006,7 @@ function resetPositions(e) {
       }
     }
   }
+  scheduleViewportFit()
   
   // Show a brief feedback
   const btnEl = $('hfs-ai-btn')
@@ -3208,6 +3467,7 @@ function watchLoginTransition() {
 
 // ── Main init ────────────────────────────────────────────────────────────
 async function init() {
+  watchAutoPlayToggle()
   await Promise.all([fetchDefaults(), loadMarked(), loadDOMPurify()])
   if (SRV.requireLogin && !HFS?.state?.username) { watchLoginTransition(); return }
   buildHTML()
@@ -3219,6 +3479,7 @@ async function init() {
   initDrag()
   initWindowDrag()
   initResize()
+  initViewportFit()
   initDragDrop()
   initHistory()
   detectGuest()

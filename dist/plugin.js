@@ -18,7 +18,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 exports.description = "Assistant bubble for HFS: search server files, web search, optional AI chat"
-exports.version = 2
+exports.version = 2.1
 exports.apiRequired = 8
 
 exports.config = {
@@ -226,7 +226,7 @@ exports.config = {
         type: 'string',
         defaultValue: 'video/video/movie/film/clip/vid, audio/audio/music/song/track/podcast, image/image/picture/photo/pic/screenshot, document/document/text/pdf/doc/note/report, media/media',
         label: 'File type modifiers',
-        helperText: 'Format: "kind/word1/word2, kind2/word3/word4". These modifiers can appear anywhere after the command to specify what type of file to search for.',
+        helperText: 'Format: "kind/word1/word2, kind2/word3/word4". These modifiers can appear anywhere after the command to specify what type of file to search for. Plural forms (word + s/es/ies) are matched automatically — only list the singular.',
     },
     fileSearchMaxResults: {
         type: 'number',

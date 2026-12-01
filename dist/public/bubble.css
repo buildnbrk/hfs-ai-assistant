@@ -50,16 +50,20 @@
 #hfs-ai-root { font-family: 'DM Mono', 'Fira Mono', monospace; }
 
 /* ── Launcher button ─────────────────────────────────────────────────────── */
+/* Sized and offset to mirror hfs-group-ptt's .gp-float-btn: 3.2em square,
+   1em from the screen edge (0.7em on narrow screens). Group PTT sits at the
+   bottom-left; this launcher sits the same distance from the bottom-right, so
+   the two icons read as level when both plugins are installed. */
 #hfs-ai-btn {
-  position: fixed; bottom: 24px; right: 24px; z-index: 9000;
-  width: 50px; height: 50px; border-radius: 50%;
-  background: var(--ai-accent); border: none; cursor: pointer;
+  position: fixed; bottom: 1em; right: 1em; left: auto; z-index: 9000;
+  width: 3.2em; height: 3.2em; padding: 0; border-radius: 50%;
+  background: var(--ai-accent); border: 1px solid transparent; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 4px 18px rgba(0,0,0,0.4);
+  box-shadow: 0 0.35em 1em rgba(0,0,0,0.3);
   transition: transform 0.15s, box-shadow 0.15s;
 }
-#hfs-ai-btn:hover { transform: scale(1.08); box-shadow: 0 6px 24px rgba(0,0,0,0.5); }
-#hfs-ai-btn svg { width: 24px; height: 24px; fill: none; stroke: var(--ai-accent-fg); stroke-width: 1.8; stroke-linecap: round; }
+#hfs-ai-btn:hover { transform: scale(1.08); box-shadow: 0 0.5em 1.4em rgba(0,0,0,0.4); }
+#hfs-ai-btn svg { width: 1.5em; height: 1.5em; fill: none; stroke: var(--ai-accent-fg); stroke-width: 1.8; stroke-linecap: round; }
 #hfs-ai-btn .ai-online-dot {
   position: absolute; top: 4px; right: 4px; width: 11px; height: 11px;
   border-radius: 50%; background: #4caf50; border: 2px solid var(--ai-dot-bdr); display: none;
@@ -103,7 +107,13 @@
     height: 65vh;
   }
   #hfs-ai-window.maximized { inset: 0 !important; border-radius: 0; }
-  #hfs-ai-btn { right: 16px; bottom: 16px; }
+  #hfs-ai-btn { right: .7em; bottom: .7em; left: auto; }
+  /* Keep text controls at 16px: iOS Safari auto-zooms inputs smaller than
+     this on focus, and that scale change would fight the keyboard viewport
+     fitting in bubble.js. */
+  #hfs-ai-window textarea,
+  #hfs-ai-window input:not([type="checkbox"]):not([type="radio"]),
+  #hfs-ai-window select { font-size: 16px !important; }
 }
 /* ── Titlebar ─────────────────────────────────────────────────────────────── */
 #hfs-ai-titlebar {
@@ -554,8 +564,10 @@
 .ai-search-balloon {
   display: none; position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%);
   background: var(--ai-surface); border: 1px solid var(--ai-border); border-radius: 10px;
-  padding: 10px 12px; width: 300px; font-size: 10px; color: var(--ai-muted);
+  padding: 10px 12px; width: min(300px, calc(100vw - 48px)); font-size: 10px; color: var(--ai-muted);
   line-height: 1.7; z-index: 999; text-align: left;
+  max-height: min(420px, 70vh); overflow-y: auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   box-shadow: 0 4px 24px rgba(0,0,0,0.4);
 }
 .ai-search-balloon::after { content:''; position:absolute; top:100%; left:50%; transform:translateX(-50%); border:5px solid transparent; border-top-color: var(--ai-border); }
